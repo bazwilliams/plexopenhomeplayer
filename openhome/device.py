@@ -21,6 +21,8 @@ REQUIRED_SERVICES = ("Product", "Playlist", "Time", "Info", "Volume")
 EVENTED_SERVICES = REQUIRED_SERVICES
 
 SUBSCRIBE_SECONDS = 300
+# How soon to try again after a subscription failed.
+RETRY_SECONDS = 15
 
 # Linn players can stop answering control requests for 20 seconds or more
 # while still playing and still sending events, so a request is given that long
@@ -129,7 +131,11 @@ class OpenHomeDevice(object):
     async def _subscribe_loop(self):
         while True:
             await asyncio.gather(*[self._subscribe(s) for s in EVENTED_SERVICES])
-            await asyncio.sleep(SUBSCRIBE_SECONDS // 2)
+            # A failed renewal leaves the old subscription running out half way
+            # through the usual wait, so one more failure would mean a gap in
+            # events. Try again soon instead.
+            missing = [s for s in EVENTED_SERVICES if not self._sids.get(s)]
+            await asyncio.sleep(RETRY_SECONDS if missing else SUBSCRIBE_SECONDS // 2)
 
     async def _subscribe(self, service):
         """Subscribe, or renew the existing subscription, to one service's events."""

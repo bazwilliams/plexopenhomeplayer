@@ -117,6 +117,30 @@ class SubscriptionTest(unittest.TestCase):
         self.assertIn("CALLBACK", calls[1])
         self.assertEqual(d._sids["Time"], "uuid:new")
 
+    def test_a_failed_subscription_is_retried_soon(self):
+        """Observed live 2026-12-04: renewals timing out while the player
+        stalled. Waiting the usual 150s left the old subscription expiring
+        before the next attempt."""
+        d = self._device()
+        sleeps = []
+
+        async def subscribe(service):
+            if service != "Product" or sleeps:
+                d._sids[service] = "uuid:ok"
+            else:
+                d._sids.pop(service, None)
+
+        async def sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) == 2:
+                raise asyncio.CancelledError
+
+        d._subscribe = subscribe
+        with mock.patch.object(od.asyncio, "sleep", sleep):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(d._subscribe_loop())
+        self.assertEqual(sleeps, [od.RETRY_SECONDS, od.SUBSCRIBE_SECONDS // 2])
+
     def test_a_forgotten_subscription_is_replaced(self):
         d = self._device()
         d._sids["Time"] = "uuid:old"
