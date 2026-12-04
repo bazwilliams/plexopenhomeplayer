@@ -564,6 +564,33 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(player.calls[-2:], [("IdArray", None), ("Id", None)])
         self.assertIsNone(pa.settings.get_session("u1"))
 
+    def test_a_stopped_player_still_holding_the_window_is_resumed_stopped(self):
+        """Observed live 2026-12-04: Stop leaves the player on Id 0 with its
+        playlist in place, and that was taken for something else playing."""
+        player = self._played()
+        player.current = 0
+        held = list(player.playlist)
+        a = self._restart(player, FakeQueue(selected=6))
+        self.assertIsNotNone(a.queue)
+        self.assertEqual(a.queue.info.playQueueSelectedItemOffset, 6)
+        self.assertEqual(player.playlist, held)
+        self.assertEqual([c[0] for c in player.calls], ["IdArray", "Id"])
+        self.assertIsNotNone(pa.settings.get_session("u1"))
+
+        async def press_play():
+            await a.play()
+
+        player.calls.clear()
+        asyncio.run(press_play())
+        self.assertEqual(player.calls, [("SeekId", a._entry(item_id=1006).linn_id)])
+
+    def test_a_stopped_player_with_another_playlist_is_left_alone(self):
+        player = self._played()
+        player.current = 0
+        player.playlist = [5001, 5002]
+        a = self._restart(player, FakeQueue(selected=6))
+        self.assertIsNone(a.queue)
+
     def test_a_queue_that_has_gone_is_not_resumed(self):
         player = self._played()
         queue = FakeQueue(selected=0)

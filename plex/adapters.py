@@ -402,10 +402,10 @@ class PlexLinnAdapter(object):
     async def restore_session(self):
         """Pick up the queue this player was playing before a restart.
 
-        Only if the player is still playing one of the tracks this adapter
-        put in its playlist. If it has moved on to something else, such as an
-        album started from its own app, the session is dropped and its
-        playlist left alone.
+        Only if the player is still on one of the tracks this adapter put in
+        its playlist, or is stopped with that playlist still in place. If it
+        has moved on to something else, such as an album started from its own
+        app, the session is dropped and its playlist left alone.
         """
         session = settings.get_session(self.device.uuid)
         if not session:
@@ -431,7 +431,10 @@ class PlexLinnAdapter(object):
                 settings.save_session(self.device.uuid, None)
                 return
             saved = {linn_id: item_id for linn_id, item_id in session.get("window", [])}
-            if current not in saved or current not in ids:
+            # Stop leaves the player on no track (Id 0) with its playlist in
+            # place, which is still ours to resume, stopped.
+            stopped_on_ours = current == 0 and any(i in saved for i in ids)
+            if not stopped_on_ours and (current not in saved or current not in ids):
                 print(f"{name} is playing something else now, not resuming its last queue")
                 settings.save_session(self.device.uuid, None)
                 return
@@ -443,6 +446,12 @@ class PlexLinnAdapter(object):
             self.queue = queue
             self.state.id_array = ids
             self.state.track_id = current
+            if stopped_on_ours:
+                # Where the server last had it, from the timelines it was sent.
+                offset = await self.queue.selected_offset()
+                print(f"{name} resumed {session['container_key']}, stopped at position {offset}")
+                self._wake({"state", "current_uri"})
+                return
             offset = await self._find_offset(saved[current])
             if offset is None:
                 print(f"{name} last queue no longer has its current track, not resuming")
