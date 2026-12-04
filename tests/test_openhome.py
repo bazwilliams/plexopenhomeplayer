@@ -15,6 +15,28 @@ def id_array(*ids):
     return base64.b64encode(struct.pack(f">{len(ids)}I", *ids)).decode()
 
 
+class AccessLogTest(unittest.TestCase):
+
+    def _record(self, method, path):
+        import logging
+        return logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '%s - "%s %s HTTP/%s" %d',
+                                 ("10.0.0.9:5000", method, path, "1.1", 200), None)
+
+    def test_routine_requests_are_dropped(self):
+        import plex.plexserver as ps
+        f = ps.QuietAccessLog()
+        for method, path in (("GET", "/player/timeline/poll?wait=1&commandID=3"), ("GET", "/resources"),
+                             ("NOTIFY", "/openhome/callback/u1/Time"), ("GET", "/")):
+            self.assertFalse(f.filter(self._record(method, path)), path)
+
+    def test_commands_are_kept_without_their_tokens(self):
+        import plex.plexserver as ps
+        record = self._record("GET", "/player/playback/playMedia?token=transient-secret&key=1")
+        self.assertTrue(ps.QuietAccessLog().filter(record))
+        self.assertNotIn("secret", record.getMessage())
+        self.assertIn("/player/playback/playMedia", record.getMessage())
+
+
 class ParsingTest(unittest.TestCase):
 
     def test_event_properties(self):
@@ -582,11 +604,46 @@ class ReportingTest(unittest.TestCase):
 
             player.action = action
             await a._load()
-            event(a, "Playlist", TransportState="Stopped")
-            seen.append(a.plex_state)
             return seen
 
-        self.assertEqual(asyncio.run(run()), ["playing", "stopped"])
+        self.assertEqual(asyncio.run(run()), ["playing"])
+
+    def test_a_late_stopped_after_the_load_is_still_hidden(self):
+        """Observed live 2026-12-04: the Stopped sent when the playlist was
+        cleared arrived after the load had finished, and Plexamp sent stop."""
+        async def run():
+            a, player = adapter()
+            await a._load()
+            event(a, "Playlist", TransportState="Stopped")
+            during = a.plex_state
+            event(a, "Playlist", Id=a.window[0].linn_id, TransportState="Playing")
+            event(a, "Playlist", TransportState="Stopped")
+            return during, a.plex_state
+
+        self.assertEqual(asyncio.run(run()), ("playing", "stopped"))
+
+    def test_the_load_grace_runs_out(self):
+        async def run():
+            a, player = adapter()
+            await a._load()
+            event(a, "Playlist", TransportState="Stopped")
+            with mock.patch.object(pa, "monotonic", return_value=pa.monotonic() + pa.LOAD_GRACE_SECONDS + 1):
+                return a.plex_state
+
+        self.assertEqual(asyncio.run(run()), "stopped")
+
+    def test_tracks_cleared_by_a_load_are_not_deleted_again(self):
+        """Observed live 2026-12-04: an IdArray from before the playlist was
+        cleared arrived during the load, and the tidy-up deleted each old
+        track again, getting Id not found."""
+        async def run():
+            a, player = adapter(FakeQueue(selected=5))
+            event(a, "Playlist", IdArray=id_array(1, 2, 3))
+            player.calls.clear()
+            await a._load()
+            return player
+
+        self.assertEqual([c for c in asyncio.run(run()).calls if c[0] == "DeleteId"], [])
 
     def test_volume_is_scaled_to_percent(self):
         async def run():

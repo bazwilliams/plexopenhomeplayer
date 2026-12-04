@@ -34,7 +34,7 @@ class PlayQueue(object):
     async def get_info(self):
         if self.info is None:
             url = self.plex_lib.build_url(self.container_key)
-            print(f"get queue {url}")
+            print(f"get queue {self.container_key}")
             async with g.http.get(url, headers={"Accept": "application/json"}) as res:
                 res.raise_for_status()
                 self.info = DotMap((await res.json())['MediaContainer'])
@@ -51,7 +51,6 @@ class PlayQueue(object):
         old_selected_item_id = await self.selected_item_id()
         old_selected_item_offset = await self.selected_offset()
         url = self.plex_lib.build_url(self.container_key)
-        print(f"refresh queue from {url}")
         async with g.http.get(url, headers={"Accept": "application/json"}) as res:
             res.raise_for_status()
             info = DotMap((await res.json())['MediaContainer'])
@@ -70,8 +69,6 @@ class PlayQueue(object):
             if new_available_offset is None or start_offset is None:
                 raise Exception("refreshed queue has no current selected item?")
             selected_offset = new_available_offset + start_offset
-            print(f"refreshed queue info SelectedItemOffset {old_selected_item_offset} -> {selected_offset}, "
-                  f"start_offset {self.start_offset} -> {start_offset}")
             info.playQueueSelectedItemID = old_selected_item_id
             info.playQueueSelectedItemOffset = selected_offset
             self.info = info
@@ -161,10 +158,8 @@ class PlayQueue(object):
             info = DotMap((await res.json())['MediaContainer'])
             if after:
                 self.info.Metadata += info.Metadata
-                print(f"queue {self.container_key} append {len(info.Metadata)} items")
             else:
                 self.info.Metadata = info.Metadata + self.info.Metadata
-                print(f"queue {self.container_key} prepend {len(info.Metadata)} items")
                 self.start_offset -= len(info.Metadata)
 
     async def available_tracks(self):

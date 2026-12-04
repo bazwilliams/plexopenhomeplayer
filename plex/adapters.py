@@ -1,4 +1,5 @@
 import asyncio
+from time import monotonic
 from urllib.parse import quote
 from xml.sax.saxutils import escape
 
@@ -85,6 +86,12 @@ AHEAD = 6
 # on in the background and the controller is answered anyway, rather than left
 # spinning.
 RESPOND_WITHIN = 8
+
+# After a load, how long controllers go on being told playing (or paused) until
+# the player reports the new track. Its events lag behind, and the Stopped it
+# sent when its playlist was cleared can arrive after the load has finished;
+# a controller shown that sends stop. Only a cap: the new track ends it.
+LOAD_GRACE_SECONDS = 15
 
 TRANSPORT_STATES = {"Playing": "PLAYING", "Paused": "PAUSED_PLAYBACK",
                     "Stopped": "STOPPED", "Buffering": "TRANSITIONING"}
@@ -186,7 +193,6 @@ class WindowEntry(object):
 class PlexLinnAdapter(object):
 
     def __init__(self, device, query: QueryParams = None):
-        print(f"init adapter for {device}")
         self.device = device
         self.plex_lib = PlexLib()
         if query is not None:
@@ -204,6 +210,10 @@ class PlexLinnAdapter(object):
         # "playing" or "paused" while a new queue is being loaded, reported to
         # controllers instead of the stopped state the player passes through.
         self._loading = None
+        # Once a load has finished: until when _loading still stands, and the
+        # playlist entry whose arrival ends it.
+        self._loading_until = 0
+        self._loading_id = None
         # Seconds into the track at the last Time event, to tell a track that
         # ran to its end from one that was skipped.
         self._last_seconds = 0
@@ -256,6 +266,8 @@ class PlexLinnAdapter(object):
             if "Mute" in props:
                 s.muted = "1" if props["Mute"] in ("true", "1") else "0"
                 changed.add("volume")
+        if self._loading:
+            self._settle_loading()
         if changed:
             self._wake(changed)
 
@@ -461,18 +473,23 @@ class PlexLinnAdapter(object):
         """Replace the player's playlist with the window around the selected track."""
         async with self._lock:
             self._loading = "paused" if paused else "playing"
+            self._loading_until = 0
             self._wake({"state"})
+            loaded = False
             try:
                 await self.device.action("Product", "SetStandby", Value="false")
                 await self.device.action("Product", "SetSourceBySystemName", Value="Playlist")
                 await self.device.action("Playlist", "DeleteAll")
                 self.window = []
-                self._deleted = set()
+                # Gone now, though IdArray events sent before the clear may
+                # still list them.
+                self._deleted = set(self.state.id_array or [])
                 track = await self.queue.selected_track()
                 # The first track into an empty playlist starts playing by
                 # itself, so it goes in first and the rest around it.
                 linn_id = await self._insert(0, track)
                 self.window = [WindowEntry(linn_id, track.playQueueItemID)]
+                self._loading_id = linn_id
                 if paused:
                     try:
                         await self.device.action("Playlist", "Pause")
@@ -484,9 +501,24 @@ class PlexLinnAdapter(object):
                     await self._try("seek", self.device.action("Playlist", "SeekSecondAbsolute",
                                                                Value=offset // 1000))
                 await self._reconcile()
+                loaded = True
             finally:
-                self._loading = None
+                if loaded:
+                    self._loading_until = monotonic() + LOAD_GRACE_SECONDS
+                    self._settle_loading()
+                else:
+                    self._loading = None
                 self._wake({"state"})
+
+    def _settle_loading(self):
+        """End the loading state once the player shows the loaded track."""
+        if not self._loading or not self._loading_until:
+            return
+        arrived = self.state.track_id == self._loading_id and (
+            self.state.state == "PLAYING" or
+            (self._loading == "paused" and self.state.state == "PAUSED_PLAYBACK"))
+        if arrived or monotonic() >= self._loading_until:
+            self._loading = None
 
     async def _try(self, what, coro):
         try:
@@ -535,6 +567,7 @@ class PlexLinnAdapter(object):
         await self._respond_within("pause", self.device.action("Playlist", "Pause"))
 
     async def stop(self):
+        self._loading = None
         await self._respond_within("stop", self.device.action("Playlist", "Stop"))
 
     async def next(self):
@@ -631,6 +664,8 @@ class PlexLinnAdapter(object):
 
     @property
     def plex_state(self):
+        if self._loading:
+            self._settle_loading()
         if self._loading:
             return self._loading
         return PLEX_STATES.get(self.state.state)

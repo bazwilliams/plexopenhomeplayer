@@ -13,6 +13,7 @@ from fastapi.templating import Jinja2Templates
 from plex import pin_login
 from datetime import datetime, timedelta
 import aiohttp
+import logging
 
 
 XML_HEADER = '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -142,8 +143,30 @@ async def build_response(content: str, device: OpenHomeDevice = None, target_uui
                     headers=headers)
 
 
+class QuietAccessLog(logging.Filter):
+    """Keeps the access log to commands.
+
+    Controllers ask every player for its timeline about once a second and
+    players send an event for every change, which buried everything else.
+    Query strings are dropped too: Plex passes tokens in them.
+    """
+    ROUTINE = ("/player/timeline/poll", "/resources", "/openhome/callback/", "/favicon.ico")
+
+    def filter(self, record):
+        args = record.args
+        if not isinstance(args, tuple) or len(args) < 5:
+            return True
+        path = str(args[2]).split("?", 1)[0]
+        if path.startswith(self.ROUTINE) or (path == "/" and args[1] == "GET"):
+            return False
+        record.args = args[:2] + (path,) + args[3:]
+        return True
+
+
 @s.on_event("startup")
 async def on_startup():
+    # Here rather than at import: uvicorn sets up its loggers when it starts.
+    logging.getLogger("uvicorn.access").addFilter(QuietAccessLog())
     g.http = aiohttp.ClientSession(fallback_charset_resolver=fallback_charset)
     asyncio.create_task(register_known_devices(), name="known devices")
     await discover.discover()
@@ -412,18 +435,12 @@ async def set_parameters(commandID: int,
     return await build_response("", target_uuid=target_uuid)
 
 
-waiting_poll_count = 0
 @s.get("/player/timeline/poll")
 async def timeline_poll(request: Request,
                         commandID: int,
                         wait: int = 0,
                         target_uuid: str = Header(None, alias="x-plex-target-client-identifier"),
                         client_uuid: str = Header(None, alias="x-plex-client-identifier")):
-    global waiting_poll_count
-    waiting_poll_count += 1
-    if waiting_poll_count > 3:
-        print(f"waiting poll {waiting_poll_count}")
-    begin_time = datetime.utcnow()
     guess_host_ip(request)
     sub_man.update_command_id(target_uuid, client_uuid, commandID)
     device = await get_device_by_uuid(target_uuid)
@@ -439,9 +456,6 @@ async def timeline_poll(request: Request,
         await asyncio.sleep(settings.plex_notify_interval)
         msg = await sub_man.msg_for_device(device)
     msg = msg.format(command_id=commandID)
-    if datetime.utcnow() - begin_time >= timedelta(milliseconds=500):
-        print(f"{request.url} used {datetime.utcnow() - begin_time}")
-    waiting_poll_count -= 1
     asyncio.create_task(sub_man.notify_server_device(device, force=True))
     return await build_response(msg, device=device, headers=timeline_poll_headers(device))
 
@@ -478,7 +492,6 @@ async def resources(request: Request, target_uuid: str = Header(None, alias="x-p
     device = await get_device_by_uuid(target_uuid)
     if device is None:
         raise HTTPException(404, f"no device {target_uuid}")
-    print(f"resource for {device.name}")
     res = "<MediaContainer>"
     res += f'<Player title="{device.name}" protocol="plex" protocolVersion="1" ' \
            f'protocolCapabilities="timeline,playback,playqueues" ' \
