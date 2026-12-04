@@ -309,6 +309,15 @@ class PlexLinnAdapter(object):
     async def _on_track_changed(self, linn_id):
         """The player moved to another track: follow it in the Plex queue, then
         move the window along."""
+        try:
+            await self._follow_track(linn_id)
+        except Exception as e:
+            # A background task: without this, a failure here shows only as
+            # "Task exception was never retrieved" and controllers go on
+            # showing the previous track.
+            print(f"{self.device.name} could not follow the player to its next track: {e!r}")
+
+    async def _follow_track(self, linn_id):
         async with self._lock:
             entry = self._entry(linn_id=linn_id)
             if entry is None or self.queue is None:

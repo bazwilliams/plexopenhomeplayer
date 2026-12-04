@@ -74,32 +74,43 @@ class PlayQueue(object):
             self.info = info
             self.start_offset = start_offset
 
+    async def _fetched_more(self, after):
+        """Fetch more of the queue; whether that added anything.
+
+        Callers loop on this rather than recursing until the wanted part has
+        arrived: when the server had nothing more to give, that recursed
+        until Python gave up, and the player's track change was lost (seen
+        live with a queue whose first page started at offset 1).
+        """
+        before = (self.start_offset, len(self.info.Metadata))
+        await self.more(after=after)
+        return (self.start_offset, len(self.info.Metadata)) != before
+
     async def set_selected_offset(self, offset):
         assert 0 <= offset < await self.total_count()
         info = await self.get_info()
-        if offset > self.last_offset - MIN_QUEUE_GAP and self.last_offset + 1 < await self.total_count():
-            await self.more(after=True)
-            await self.set_selected_offset(offset)
-        elif offset < self.start_offset + MIN_QUEUE_GAP and self.start_offset > 0:
-            await self.more(after=False)
-            await self.set_selected_offset(offset)
-        else:
-            info.playQueueSelectedItemOffset = offset
-            info.playQueueSelectedItemID = (await self.selected_track()).playQueueItemID
+        # Keep MIN_QUEUE_GAP items loaded either side of the selection where
+        # the queue has them.
+        while True:
+            if offset > self.last_offset - MIN_QUEUE_GAP and self.last_offset + 1 < await self.total_count():
+                after = True
+            elif offset < self.start_offset + MIN_QUEUE_GAP and self.start_offset > 0:
+                after = False
+            else:
+                break
+            if not await self._fetched_more(after):
+                break
+        info.playQueueSelectedItemOffset = offset
+        info.playQueueSelectedItemID = (await self.selected_track()).playQueueItemID
 
     async def track(self, offset):
         if self.info is None:
             await self.get_info()
         assert 0 <= offset < await self.total_count()
-        if offset > self.last_offset:
-            await self.more(after=True)
-            return await self.track(offset)
-        elif offset < self.start_offset:
-            await self.more(after=False)
-            return await self.track(offset)
-        else:
-            offset = offset - self.start_offset
-            return (await self.available_tracks())[offset]
+        while offset > self.last_offset or offset < self.start_offset:
+            if not await self._fetched_more(after=offset > self.last_offset):
+                raise IndexError(f"queue {self.container_key} has no item at offset {offset}")
+        return (await self.available_tracks())[offset - self.start_offset]
 
     async def selected_track(self):
         return await self.track(await self.selected_offset())
@@ -147,7 +158,7 @@ class PlayQueue(object):
             t = await self.track(self.start_offset + (await self.available_count()) - 1)
             args['center'] = t.playQueueItemID
         else:
-            if self.start_offset <= 1:
+            if self.start_offset <= 0:
                 return
             args['includeBefore'] = 1
             t = await self.track(self.start_offset)
