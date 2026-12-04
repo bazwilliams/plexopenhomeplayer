@@ -356,6 +356,7 @@ class WindowTest(unittest.TestCase):
         async def run():
             a, player = adapter(FakeQueue(selected=5))
             await a._load()
+            event(a, "Playlist", IdArray=id_array(*player.playlist))
             removed = player.playlist[8]
             player.playlist.remove(removed)
             event(a, "Playlist", IdArray=id_array(*player.playlist))
@@ -364,6 +365,50 @@ class WindowTest(unittest.TestCase):
             return player
 
         self.assertEqual(asyncio.run(run()).held(), [2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+
+    def test_a_late_playlist_report_does_not_put_tracks_in_twice(self):
+        """Observed live 2026-12-04: after a load, the player's IdArray event
+        still listed only the first track, the next reconcile took the other
+        six as removed and inserted them again, and the player held 13."""
+        async def run():
+            a, player = adapter(FakeQueue(selected=0))
+            first_only = []
+            orig = player.action
+
+            async def action(service, name, **args):
+                r = await orig(service, name, **args)
+                if name == "Insert" and not first_only:
+                    first_only.append(player.playlist[0])
+                return r
+
+            player.action = action
+            await a._load()
+            event(a, "Playlist", IdArray=id_array(*first_only))
+            event(a, "Playlist", Id=first_only[0])
+            await asyncio.sleep(0.01)
+            async with a._lock:
+                pass
+            return player
+
+        self.assertEqual(asyncio.run(run()).held(), [0, 1, 2, 3, 4, 5, 6])
+
+    def test_tracks_the_adapter_did_not_add_are_removed(self):
+        async def run():
+            a, player = adapter(FakeQueue(selected=5))
+            await a._load()
+            event(a, "Playlist", IdArray=id_array(*player.playlist))
+            player.next_id += 1
+            stray = player.next_id
+            player.playlist.append(stray)
+            player.uris[stray] = "http://elsewhere/parts/99/x.flac"
+            event(a, "Playlist", IdArray=id_array(*player.playlist))
+            async with a._lock:
+                await a._reconcile()
+            return stray, player
+
+        stray, player = asyncio.run(run())
+        self.assertNotIn(stray, player.playlist)
+        self.assertEqual(player.held(), [2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
 
     def test_repeat_one_goes_back_when_a_track_runs_to_its_end(self):
         async def run():

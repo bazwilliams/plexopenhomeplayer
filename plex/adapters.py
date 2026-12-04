@@ -174,6 +174,10 @@ class WindowEntry(object):
     def __init__(self, linn_id, item_id):
         self.linn_id = linn_id
         self.item_id = item_id
+        # Whether the player has listed this track in its IdArray yet. IdArray
+        # events lag behind inserts, so a track missing from one only counts
+        # as removed if an earlier one showed it.
+        self.confirmed = False
 
     def __repr__(self):
         return f"{self.linn_id}:{self.item_id}"
@@ -219,6 +223,10 @@ class PlexLinnAdapter(object):
                     changed.add("state")
             if "IdArray" in props:
                 s.id_array = decode_id_array(props["IdArray"])
+                present = set(s.id_array)
+                for e in self.window:
+                    if e.linn_id in present:
+                        e.confirmed = True
             if "Id" in props:
                 new_id = int(props["Id"] or 0)
                 if new_id != s.track_id:
@@ -312,9 +320,18 @@ class PlexLinnAdapter(object):
         playing = self.state.track_id
 
         # Tracks removed in the player's own app are gone from its playlist.
+        # Only ones the player has already listed: IdArray events lag behind
+        # inserts, and treating a just-inserted track as removed put it in
+        # again, so the player played it twice.
         if self.state.id_array is not None:
             present = set(self.state.id_array)
-            self.window = [e for e in self.window if e.linn_id in present or e.linn_id == playing]
+            self.window = [e for e in self.window
+                           if e.linn_id in present or not e.confirmed or e.linn_id == playing]
+            # And anything in the playlist this adapter did not put there, such
+            # as tracks added in the player's app or left by an earlier load.
+            ours = {e.linn_id for e in self.window}
+            for linn_id in present - ours - {playing}:
+                await self._try("tidy", self.device.action("Playlist", "DeleteId", Value=linn_id))
 
         async def delete(entry):
             await self.device.action("Playlist", "DeleteId", Value=entry.linn_id)
