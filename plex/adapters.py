@@ -117,6 +117,11 @@ RESPOND_WITHIN = 8
 # a controller shown that sends stop. Only a cap: the new track ends it.
 LOAD_GRACE_SECONDS = 15
 
+# How long a load waits for the player to start the track before seeking into
+# it. A seek sent while the player is still buffering the track is accepted and
+# then ignored, so the track plays from the start.
+SEEK_WAIT_SECONDS = 10
+
 TRANSPORT_STATES = {"Playing": "PLAYING", "Paused": "PAUSED_PLAYBACK",
                     "Stopped": "STOPPED", "Buffering": "TRANSITIONING"}
 PLEX_STATES = {"PLAYING": "playing", "TRANSITIONING": "playing",
@@ -534,6 +539,7 @@ class PlexLinnAdapter(object):
                     # buffering a moment later had not, and sat stopped.
                     await self.device.action("Playlist", "SeekId", Value=linn_id)
                 if offset >= 1000:
+                    await self._wait_until_started(linn_id, paused)
                     await self._try("seek", self.device.action("Playlist", "SeekSecondAbsolute",
                                                                Value=offset // 1000))
                 await self._reconcile()
@@ -545,6 +551,17 @@ class PlexLinnAdapter(object):
                 else:
                     self._loading = None
                 self._wake({"state"})
+
+    async def _wait_until_started(self, linn_id, paused=False):
+        """Wait for the player to be playing (or paused on) a track, briefly."""
+        wanted = "PAUSED_PLAYBACK" if paused else "PLAYING"
+        deadline = monotonic() + SEEK_WAIT_SECONDS
+        while not (self.state.track_id == linn_id and self.state.state == wanted):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                print(f"{self.device.name} track not started after {SEEK_WAIT_SECONDS}s, seeking anyway")
+                return
+            await self.wait_for_event(remaining, interesting_fields=["state", "current_uri"])
 
     def _settle_loading(self):
         """End the loading state once the player shows the loaded track."""

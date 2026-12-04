@@ -625,10 +625,34 @@ class WindowTest(unittest.TestCase):
         a, player = asyncio.run(run())
         self.assertIn(("SeekId", a._entry(item_id=1005).linn_id), player.calls)
 
+    def test_a_load_seeks_only_once_the_track_is_playing(self):
+        """Observed live 2026-12-04: a handoff from Plexamp at 176s played
+        from the start, the seek having gone in while the player buffered."""
+        async def run():
+            a, player = adapter(FakeQueue(selected=5))
+            orig = player.action
+            order = []
+
+            async def action(service, name, **args):
+                r = await orig(service, name, **args)
+                order.append((name, a.state.state))
+                if name == "SeekId":
+                    loop = asyncio.get_running_loop()
+                    loop.call_later(0.05, lambda: event(a, "Playlist", Id=args["Value"], TransportState="Playing"))
+                return r
+
+            player.action = action
+            await a._load(offset=176000)
+            return order
+
+        order = asyncio.run(run())
+        self.assertIn(("SeekSecondAbsolute", "PLAYING"), order)
+
     def test_a_paused_load_is_paused(self):
         async def run():
             a, player = adapter(FakeQueue(selected=5))
-            await a._load(paused=True, offset=30500)
+            with mock.patch.object(pa, "SEEK_WAIT_SECONDS", 0.05):
+                await a._load(paused=True, offset=30500)
             return player
 
         calls = asyncio.run(run()).calls
