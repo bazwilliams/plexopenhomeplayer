@@ -8,6 +8,7 @@ from dotmap import DotMap
 from starlette.datastructures import QueryParams
 
 from openhome.device import OpenHomeError, decode_id_array
+from plex import server_address
 from plex.play_queue import PlayQueue, UNLIMITED
 from utils import g, pms_header, clamp_elapsed
 from settings import settings
@@ -23,16 +24,20 @@ class PlexLib(object):
         self.port = ''
         self.token = ''
         self.machine_id = ''
+        # The server's IPv4 address on the player's network, when the
+        # controller gave its IPv6 name. PLEX_LAN_ADDRESS overrides it.
+        self.lan_address = None
 
     def build_url(self, resource, token=True):
         protocol, address = self.protocol, self.address
+        lan_address = settings.plex_lan_address or self.lan_address
         if settings.force_http and address and address.endswith(".plex.direct"):
             # plex.direct encodes the server address in its first label, as
             # 10-0-0-14.<hash>.plex.direct for IPv4 and the dashed form of the
             # address for IPv6.
             head = address.split(".")[0]
-            if settings.plex_lan_address:
-                address = settings.plex_lan_address
+            if lan_address:
+                address = lan_address
                 protocol = "http"
             elif head.count("-") == 3 and head.replace("-", "").isdigit():
                 address = head.replace("-", ".")
@@ -42,7 +47,7 @@ class PlexLib(object):
                 # renderer can fetch without being told the address to use.
                 print(f"FORCE_HTTP is set but no LAN address can be derived from "
                       f"{address}; set PLEX_LAN_ADDRESS to the server's LAN address")
-        elif address and address.endswith(".plex.direct") and settings.plex_lan_address:
+        elif address and address.endswith(".plex.direct") and lan_address:
             # A controller on IPv6 names the server by its IPv6 address, and
             # players that only do IPv4 (Linn among them) then cannot fetch
             # anything from it. The same plex.direct name for the LAN IPv4
@@ -50,7 +55,7 @@ class PlexLib(object):
             # the server's hash.
             head, rest = address.split(".", 1)
             if not (head.count("-") == 3 and head.replace("-", "").isdigit()):
-                address = f"{settings.plex_lan_address.replace('.', '-')}.{rest}"
+                address = f"{lan_address.replace('.', '-')}.{rest}"
         url = f"{protocol}://{address}:{self.port}{resource}"
         if token:
             if "?" in resource:
@@ -66,7 +71,17 @@ class PlexLib(object):
         self.address = query.get("address", self.address)
         self.port = int(query.get("port", self.port))
         self.token = query.get("token", self.token)
-        self.machine_id = query.get("machineIdentifier", self.machine_id)
+        machine_id = query.get("machineIdentifier", self.machine_id)
+        if machine_id != self.machine_id:
+            self.lan_address = None
+        self.machine_id = machine_id
+
+    def needs_lan_address(self):
+        """Whether the server is named by an address an IPv4-only player can't use."""
+        if not self.address or not self.address.endswith(".plex.direct"):
+            return False
+        head = self.address.split(".")[0]
+        return not (head.count("-") == 3 and head.replace("-", "").isdigit())
 
     def get_info(self):
         return dict(protocol=self.protocol,
@@ -429,6 +444,7 @@ class PlexLinnAdapter(object):
                 self.plex_lib.protocol, self.plex_lib.address = lib["protocol"], lib["address"]
                 self.plex_lib.port, self.plex_lib.token = lib["port"], lib["token"]
                 self.plex_lib.machine_id = lib["machine_id"]
+                await self._find_lan_address()
                 queue = self.plex_lib.get_queue(session["container_key"])
                 await queue.get_info()
                 ids = decode_id_array((await self.device.action("Playlist", "IdArray")).get("Array"))
@@ -558,9 +574,25 @@ class PlexLinnAdapter(object):
 
     # --- commands from controllers ----------------------------------------------
 
+    async def _find_lan_address(self):
+        """Look up the server's IPv4 address on this player's network, when the
+        controller named it by IPv6 and PLEX_LAN_ADDRESS is not set."""
+        lib = self.plex_lib
+        if settings.plex_lan_address or not lib.machine_id or not lib.needs_lan_address():
+            return
+        addresses = await server_address.local_ipv4_addresses(lib.machine_id, preferred_uuid=self.device.uuid)
+        found = server_address.closest(addresses, self.device.ip)
+        if found and found != lib.lan_address:
+            print(f"{self.device.name} will reach the Plex server at {found}")
+        elif not found:
+            print(f"{self.device.name} could not find the Plex server's IPv4 address on plex.tv; "
+                  f"set PLEX_LAN_ADDRESS if tracks will not play")
+        lib.lan_address = found
+
     async def play_media(self, container_key, key=None, offset=0, paused=False, query_params: QueryParams = None):
         if query_params is not None:
             self.plex_lib.update(query_params)
+        await self._find_lan_address()
         self.queue = self.plex_lib.get_queue(container_key)
         await self.queue.get_info()
         print(f"{self.device.name} load queue {container_key} at {offset}ms{' paused' if paused else ''}")

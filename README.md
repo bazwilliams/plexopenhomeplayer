@@ -41,8 +41,7 @@ services:
     restart: unless-stopped
     network_mode: host
     environment:
-      - HOST_IP=192.168.1.10           # this machine's address on your LAN
-      - PLEX_LAN_ADDRESS=192.168.1.20  # your Plex server's IPv4 address on your LAN
+      - HOST_IP=192.168.1.10   # this machine's address on your LAN
     volumes:
       - ./plexopenhomeplayer:/config
 ```
@@ -91,8 +90,16 @@ Settings are environment variables. Usually only `HOST_IP` is needed.
 | `ALIASES` | Names to show instead of the players' own, as `uuid:name,ip:name,original name:name` | none |
 | `LOCATION_URL` | A single player's description URL, to use instead of discovery | none |
 | `FORCE_HTTP` | Give players plain `http://` links to the Plex server instead of `https://….plex.direct`, for players that can't fetch https. The token is then sent unencrypted on your LAN | `false` |
-| `PLEX_LAN_ADDRESS` | The Plex server's IPv4 LAN address. When a controller names the server by its IPv6 address, players are given the IPv4 one instead, still over https: many OpenHome players, Linn included, can't fetch over IPv6. Also used with `FORCE_HTTP` | none |
+| `PLEX_LAN_ADDRESS` | The Plex server's IPv4 LAN address, to use instead of looking it up (see below). Also used with `FORCE_HTTP` | looked up on plex.tv |
 | `CONFIG_PATH` | Where links (`data.json`) and sessions (`sessions.json`) are stored | `/config` in Docker |
+
+**IPv6:** a controller on IPv6 (Plexamp on a phone, for example) names the Plex
+server by its IPv6 address, which many OpenHome players, Linn included, can't
+fetch from. Players are then given the server's IPv4 address instead, still over
+https. That address is looked up on plex.tv using a linked profile, choosing the
+server's local address on the player's own network, and is checked again
+hourly, so it follows the server if its address changes. Set `PLEX_LAN_ADDRESS`
+only if the lookup can't find it.
 
 Players are found by searching for the OpenHome Playlist service, so other UPnP
 devices on the network are ignored. A player's uuid is shown in the log when it

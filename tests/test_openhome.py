@@ -8,6 +8,7 @@ from unittest import mock
 from dotmap import DotMap
 
 import plex.adapters as pa
+import plex.server_address as sa
 import openhome.device as od
 
 
@@ -69,6 +70,94 @@ class PlexAddressTest(unittest.TestCase):
                          "http://192.168.1.166:32400/library/parts/1/file.flac?X-Plex-Token=tok")
 
 
+class ServerAddressTest(unittest.TestCase):
+    """The server's IPv4 address looked up on plex.tv, rather than configured."""
+
+    MACHINE = "5c0b1e6ed8aefec2401d34b3eb54f6dd2bdbe3de"
+    HASH = "27f3dbf01b8946ee921b3589eefc4d27"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._old_path = pa.settings.config_path
+        pa.settings.config_path = self.tmp.name
+        sa._cache.clear()
+        pa.settings.add_link_for_uuid("u1", "stale-token", "Louise")
+        pa.settings.add_link_for_uuid("u2", "good-token", "Barry")
+
+    def tearDown(self):
+        pa.settings.config_path = self._old_path
+        sa._cache.clear()
+        self.tmp.cleanup()
+
+    def _resources(self):
+        import json
+        conn = lambda address, local=True, ipv6=False, relay=False: dict(
+            address=address, local=local, IPv6=ipv6, relay=relay, protocol="https", port=32400)
+        return json.dumps([
+            dict(clientIdentifier="someone-else", connections=[conn("10.9.9.9")]),
+            dict(clientIdentifier=self.MACHINE, connections=[
+                conn("192.168.1.166"), conn("172.17.0.1"), conn("172.18.0.1"),
+                conn("fd13:d3de:bcbb:4246:a2b3:ccff:fee1:7af4", ipv6=True),
+                conn("217.155.22.125", local=False), conn("10.0.0.1", relay=True)])])
+
+    def _http(self, calls):
+        def get(url, headers=None, **kwargs):
+            calls.append(headers["X-Plex-Token"])
+            if headers["X-Plex-Token"] == "stale-token":
+                return FakeResponse(status=401)
+            return FakeResponse(self._resources())
+        return mock.Mock(get=get)
+
+    def test_the_address_on_the_players_network_is_chosen(self):
+        """Seen live: the server also lists two Docker bridge addresses."""
+        self.assertEqual(sa.closest(["172.17.0.1", "192.168.1.166", "172.18.0.1"], "192.168.1.236"), "192.168.1.166")
+
+    def test_local_ipv4_addresses_are_found_trying_each_profile(self):
+        calls = []
+        with mock.patch.object(sa.g, "http", self._http(calls)):
+            found = asyncio.run(sa.local_ipv4_addresses(self.MACHINE, preferred_uuid="u1"))
+            again = asyncio.run(sa.local_ipv4_addresses(self.MACHINE))
+        self.assertEqual(found, ["192.168.1.166", "172.17.0.1", "172.18.0.1"])
+        self.assertEqual(again, found)
+        self.assertEqual(calls, ["stale-token", "good-token"], "the second lookup should come from the cache")
+
+    def _play_from_ipv6(self, lan_setting=None):
+        async def run():
+            a, player = adapter(FakeQueue(selected=0))
+            a.device.ip = "192.168.1.236"
+            a.plex_lib.get_queue = lambda key: a.queue
+            a.queue.get_info = mock.AsyncMock()
+            query = {"protocol": "https", "port": "32400", "token": "tok", "machineIdentifier": self.MACHINE,
+                     "address": f"fd13-d3de-bcbb-4246-a2b3-ccff-fee1-7af4.{self.HASH}.plex.direct"}
+            lookup = mock.AsyncMock(return_value=["172.17.0.1", "192.168.1.166"])
+            with mock.patch.object(sa, "local_ipv4_addresses", lookup), \
+                    mock.patch.object(pa.settings, "plex_lan_address", lan_setting):
+                await a.play_media("/playQueues/1", query_params=query)
+            return a, player, lookup
+
+        return asyncio.run(run())
+
+    def test_a_controller_on_ipv6_gets_tracks_on_the_ipv4_name(self):
+        a, player, lookup = self._play_from_ipv6()
+        self.assertEqual(a.plex_lib.lan_address, "192.168.1.166")
+        self.assertTrue(a.plex_lib.build_url("/library/parts/1/file.flac").startswith(
+            f"https://192-168-1-166.{self.HASH}.plex.direct:32400/"))
+
+    def test_plex_lan_address_still_overrides(self):
+        a, player, lookup = self._play_from_ipv6(lan_setting="10.1.1.1")
+        lookup.assert_not_called()
+        with mock.patch.object(pa.settings, "plex_lan_address", "10.1.1.1"):
+            url = a.plex_lib.build_url("/library/parts/1/file.flac")
+        self.assertTrue(url.startswith(f"https://10-1-1-1.{self.HASH}.plex.direct:32400/"))
+
+    def test_another_server_forgets_the_address(self):
+        lib = pa.PlexLib()
+        lib.update({"machineIdentifier": "a", "port": "32400"})
+        lib.lan_address = "192.168.1.166"
+        lib.update({"machineIdentifier": "b", "port": "32400"})
+        self.assertIsNone(lib.lan_address)
+
+
 class ParsingTest(unittest.TestCase):
 
     def test_event_properties(self):
@@ -108,6 +197,10 @@ class FakeResponse:
 
     async def text(self):
         return self._text
+
+    async def json(self):
+        import json
+        return json.loads(self._text)
 
     def raise_for_status(self):
         if not self.ok:
