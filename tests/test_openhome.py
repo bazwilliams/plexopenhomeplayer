@@ -346,6 +346,7 @@ class FakeQueue:
         self.start_offset = 0
         self.repeat = 0
         self.container_key = "/playQueues/1?own=1"
+        self.shuffled_order = None
         self.info = DotMap(playQueueID=1, playQueueSelectedItemID=self.tracks[selected].playQueueItemID,
                            playQueueSelectedItemOffset=selected)
 
@@ -373,6 +374,13 @@ class FakeQueue:
 
     async def more(self, after=True):
         pass
+
+    async def refresh_queue(self, queue_id):
+        """The server reordered everything after the selected track."""
+        if self.shuffled_order is not None:
+            selected = self.info.playQueueSelectedItemOffset
+            self.tracks = self.tracks[:selected + 1] + self.shuffled_order(self.tracks[selected + 1:])
+            self.info.playQueueShuffled = self.shuffled_order is not list
 
     async def selected_track(self):
         return self.tracks[self.info.playQueueSelectedItemOffset]
@@ -763,6 +771,48 @@ class SessionTest(unittest.TestCase):
         a = self._restart(player, queue)
         self.assertIsNone(a.queue)
         self.assertIsNone(pa.settings.get_session("u1"))
+
+
+class ShuffleTest(unittest.TestCase):
+    """Observed live 2026-12-04: Plexamp's shuffle button changed nothing,
+    because the setting was only recorded, and an artist mix that starts
+    shuffled was reported unshuffled."""
+
+    def _shuffling(self, shuffled_from_start=False):
+        async def run(toggles):
+            a, player = adapter(FakeQueue(selected=5))
+            a.queue.info.playQueueShuffled = shuffled_from_start
+            a.queue.shuffled_order = lambda rest: list(reversed(rest))
+            await a._load()
+            a._shuffle_from_queue()
+            puts = []
+
+            def put(url, **kwargs):
+                puts.append(url.split("?")[0])
+                return FakeResponse("{}")
+
+            with mock.patch.object(pa.g, "http", mock.Mock(put=put)), \
+                    mock.patch.object(type(pa.settings), "save_session"):
+                for t in toggles:
+                    await a.set_shuffle(t)
+            return a, player, puts
+        return run
+
+    def test_turning_shuffle_on_reshuffles_on_the_server_and_reloads_whats_next(self):
+        a, player, puts = asyncio.run(self._shuffling()([1]))
+        self.assertEqual(puts, ["http://pms:32400/playQueues/1/shuffle"])
+        self.assertEqual(player.held(), [2, 3, 4, 5, 19, 18, 17, 16, 15, 14])
+        self.assertEqual(a.shuffle, 1)
+
+    def test_a_queue_that_starts_shuffled_is_reported_shuffled(self):
+        a, player, puts = asyncio.run(self._shuffling(shuffled_from_start=True)([1]))
+        self.assertEqual(a.shuffle, 1)
+        self.assertEqual(puts, [], "already shuffled, so nothing to do")
+
+    def test_turning_shuffle_off_unshuffles(self):
+        a, player, puts = asyncio.run(self._shuffling(shuffled_from_start=True)([0]))
+        self.assertEqual(puts, ["http://pms:32400/playQueues/1/unshuffle"])
+        self.assertEqual(a.shuffle, 0)
 
 
 class ReportingTest(unittest.TestCase):

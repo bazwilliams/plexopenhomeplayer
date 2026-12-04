@@ -640,11 +640,13 @@ class PlexLinnAdapter(object):
         await self._find_lan_address()
         self.queue = self.plex_lib.get_queue(container_key)
         await self.queue.get_info()
+        self._shuffle_from_queue()
         print(f"{self.device.name} load queue {container_key} at {offset}ms{' paused' if paused else ''}")
         await self._respond_within("load", self._load(paused=paused, offset=offset))
 
     async def refresh_queue(self, playQueueID):
         await self.queue.refresh_queue(playQueueID)
+        self._shuffle_from_queue()
 
         async def reconcile():
             async with self._lock:
@@ -652,6 +654,40 @@ class PlexLinnAdapter(object):
 
         await self._respond_within("refresh", reconcile())
         self._wake({"state"})
+
+    def _shuffle_from_queue(self):
+        """Report shuffle as the server has the queue, not as last set here.
+
+        Some queues, such as Plexamp's artist mixes, start shuffled, and
+        reporting them unshuffled left the controller's button the wrong way
+        round.
+        """
+        info = self.queue.info if self.queue is not None else None
+        if info is not None and info.get("playQueueShuffled") is not None:
+            self.shuffle = 1 if info.playQueueShuffled else 0
+
+    async def set_shuffle(self, shuffle):
+        """Shuffle or unshuffle the queue on the server, then follow it.
+
+        A controller only says what it wants; reordering the queue is the
+        player's job, done by the server, which keeps the current track and
+        reorders what comes after it.
+        """
+        shuffle = 1 if int(shuffle) else 0
+        if self.queue is None or self.queue.info is None:
+            self.shuffle = shuffle
+            return
+        if shuffle == self.shuffle:
+            return
+        queue_id = self.queue.info.playQueueID
+        action = "shuffle" if shuffle else "unshuffle"
+        url = self.plex_lib.build_url(f"/playQueues/{queue_id}/{action}")
+        async with g.http.put(url, headers={"Accept": "application/json"}) as r:
+            r.raise_for_status()
+        print(f"{self.device.name} {action}d queue {queue_id}")
+        await self.refresh_queue(queue_id)
+        self.shuffle = shuffle
+        self.save_session()
 
     async def play(self):
         current = self._entry(item_id=self._current_item_id())

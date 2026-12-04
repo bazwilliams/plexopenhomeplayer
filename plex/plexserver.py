@@ -431,8 +431,11 @@ async def set_parameters(commandID: int,
             raise HTTPException(404, f"device not found {target_uuid}")
         adapter = await ready_adapter(device)
         if shuffle is not None:
-            adapter.shuffle = shuffle
-        if repeat is not None:
+            try:
+                await adapter.set_shuffle(shuffle)
+            except Exception as e:
+                print(f"{device.name} could not change shuffle: {e!r}")
+        if repeat is not None and adapter.queue is not None:
             adapter.queue.repeat = repeat
         adapter.save_session()
         if volume is not None:
