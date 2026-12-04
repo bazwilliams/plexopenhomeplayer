@@ -4,7 +4,7 @@ from time import monotonic
 from plex.adapters import adapter_by_device
 from utils import subscriber_send_headers, pms_header, g
 from settings import settings
-from dlna import devices, get_device_by_uuid
+from openhome import devices, get_device_by_uuid
 from datetime import datetime, timedelta
 
 TIMELINE_STOPPED = '<MediaContainer commandID="{command_id}">' \
@@ -22,8 +22,8 @@ def stopped_timeline(adapter):
     the renderer's actual level. Pressing volume up on an amp sitting at 23 then
     sends 5, which turns it down.
 
-    Volume is unknown until the first poll answers, so it stays optional. The
-    adapter and its state are not: PlexDlnaAdapter always builds a DlnaState.
+    Volume is unknown until the player's first Volume event, so it stays
+    optional. The adapter and its state are not: PlexLinnAdapter always has one.
     """
     extra = ""
     volume = adapter.state.volume
@@ -99,10 +99,6 @@ class SubscribeManager(object):
                     break
             if remove in l:
                 l.remove(remove)
-            if len(l) == 0:
-                device = await get_device_by_uuid(tu)
-                if device is not None and len(self.subscribers.get(tu, [])) == 0:
-                    device.stop_subscribe()
 
     def stop(self):
         self.running = False
@@ -172,7 +168,7 @@ class SubscribeManager(object):
         subs = self.subscribers.get(device.uuid, [])
         adapter = adapter_by_device(device)
         if adapter.no_notice:
-            print(f"ignore sub notice for {adapter.dlna.name}")
+            print(f"ignore sub notice for {adapter.device.name}")
             return
         msg = await self.msg_for_device(device)
         if msg is None:

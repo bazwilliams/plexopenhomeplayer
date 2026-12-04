@@ -1,50 +1,17 @@
 import asyncio
-from datetime import timedelta, datetime
-import random
-from time import monotonic
-from threading import Thread, current_thread
+from urllib.parse import quote
+from xml.sax.saxutils import escape
 
 import aiohttp
 from dotmap import DotMap
 from starlette.datastructures import QueryParams
 
-from plex.play_queue import PlayQueue
-from utils import parse_timedelta, convert_volume, g, pms_header, fallback_charset, clamp_elapsed
+from openhome.device import OpenHomeError, decode_id_array
+from plex.play_queue import PlayQueue, UNLIMITED
+from utils import g, pms_header, clamp_elapsed
 from settings import settings
 
 adapters = {}
-
-# How long one auto advance stays claimed before another may be scheduled for
-# the same track. Only a backstop: the claim is normally released the moment
-# the next track is selected.
-ADVANCE_CLAIM_SECONDS = 5
-
-# How close to the end a track must have got for a stop to count as it ending.
-# Measured against where playback should be by now, not the last position read:
-# a slow renderer can leave long gaps between readings, so the last one may be
-# well short of the end.
-END_TOLERANCE_MS = 5000
-
-# How long after a track is started a STOPPED from the renderer is still
-# reported to Plex as playing. Slow renderers report STOPPED while they load a
-# track, and a controller that sees "stopped" may send stop and end the queue.
-# Only a cap: the new track reaching PLAYING ends it sooner.
-ADVANCE_GRACE_SECONDS = 30
-
-
-def adapter_by_device(device, query_params: QueryParams = None):
-    a = adapters.get(device.uuid, None)
-    if a is None:
-        a = PlexDlnaAdapter(device, query_params)
-        adapters[device.uuid] = a
-    elif query_params is not None:
-        a.plex_lib.update(query_params)
-    return a
-
-
-def remove_adapter(adapter):
-    adapter.stop_plex_tv_notify()
-    del adapters[adapter.dlna.uuid]
 
 
 class PlexLib(object):
@@ -104,423 +71,387 @@ class PlexLib(object):
         return self.build_url("/:/timeline", token=False)
 
 
-class DlnaState(object):
-    changing_attrs = ("state", "volume", "elapsed", "current_uri", "current_track_duration", "muted")
 
-    def __init__(self, adapter, state_change_callback=None):
-        self.adapter = adapter
-        self.dlna = adapter.dlna
-        self._state = None
-        self._volume = None
-        self._elapsed = 0
-        self._current_uri = None
-        self._current_track_duration = None
-        self._muted = None
+# The window of the Plex play queue kept in the player's playlist: a few played
+# tracks behind the current one, so "previous" works from the player's own app,
+# and enough ahead that the player always has the next track ready and a
+# player that stops answering for a while never runs dry. Every track URL is
+# built just before it goes in, so its Plex token is always fresh.
+HISTORY = 3
+AHEAD = 6
 
-        self.looping_thread: Thread = None
-        self._thread_should_stop = False
-        self.running_loop: asyncio.AbstractEventLoop = None
-        self.state_change_callback = state_change_callback
-        self._changed_state = None
-        self.change_session_lock = None
-        self._check_all_next_loop = False
-        self.looping_wait_event: asyncio.Event = None
-        self.last_access_time = datetime.utcnow()
-        self.start_looping()
+# How long a controller's command waits for the player before it is answered.
+# Linn players can stall for 20 seconds or more; past this the command carries
+# on in the background and the controller is answered anyway, rather than left
+# spinning.
+RESPOND_WITHIN = 8
 
-    def start_looping(self):
-        print(f"{self.dlna} state start looping")
-        self.looping_thread = Thread(target=self.background_loop,
-                                     name=f"Dlna State Thread {str(self.dlna)}")
-        self.looping_thread.start()
+TRANSPORT_STATES = {"Playing": "PLAYING", "Paused": "PAUSED_PLAYBACK",
+                    "Stopped": "STOPPED", "Buffering": "TRANSITIONING"}
+PLEX_STATES = {"PLAYING": "playing", "TRANSITIONING": "playing",
+               "PAUSED_PLAYBACK": "paused", "STOPPED": "stopped"}
 
-    def background_loop(self):
-        self.running_loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self.running_loop)
-        self.running_loop.run_until_complete(self._check_loop())
+MIME_TYPES = {"flac": "audio/x-flac", "mp3": "audio/mpeg", "aac": "audio/mp4", "alac": "audio/mp4",
+              "m4a": "audio/mp4", "mp4": "audio/mp4", "ogg": "audio/ogg", "vorbis": "audio/ogg",
+              "opus": "audio/ogg", "wav": "audio/wav", "aiff": "audio/aiff", "dsf": "audio/dsf"}
 
-    def begin_change_session(self):
-        self._changed_state = DotMap()
 
-    def end_change_session(self):
-        s = self._changed_state
-        self._changed_state = None
-        return s
+def adapter_by_device(device, query_params: QueryParams = None):
+    a = adapters.get(device.uuid, None)
+    if a is None:
+        a = PlexLinnAdapter(device, query_params)
+        adapters[device.uuid] = a
+    elif query_params is not None:
+        a.plex_lib.update(query_params)
+    return a
 
-    @property
-    def check_all_next_loop(self):
-        return self._check_all_next_loop
 
-    @check_all_next_loop.setter
-    def check_all_next_loop(self, value: bool):
-        def set_value():
-            if self._check_all_next_loop != value:
-                self._check_all_next_loop = value
-                if value:
-                    self.looping_wait_event.set()
-        if current_thread() == self.looping_thread:
-            set_value()
-        elif self.running_loop is not None:
-            self.running_loop.call_soon_threadsafe(set_value)
-        else:
-            # The state loop has already stopped, which is exactly what happens
-            # during shutdown: there is no loop left to schedule onto, and the
-            # flag only matters to a loop that will not run again. Setting it
-            # directly keeps shutdown from dying on the way out.
-            set_value()
+def remove_adapter(adapter):
+    adapter.stop_plex_tv_notify()
+    del adapters[adapter.device.uuid]
 
-    def __setattr__(self, key, value):
-        if key in DlnaState.changing_attrs:
-            old_value = self.__getattr__("_" + key)
-            if old_value != value and self._changed_state is not None:
-                self._changed_state[key] = value
-                self._changed_state.old[key] = old_value
-            object.__setattr__(self, "_" + key, value)
-        else:
-            object.__setattr__(self, key, value)
 
-    def __getattr__(self, item):
-        if item in DlnaState.changing_attrs:
-            self.last_access_time = datetime.utcnow()
-            if asyncio.get_running_loop() != self.running_loop:
-                self.running_loop.call_soon_threadsafe(self.looping_wait_event.set)
-            return object.__getattribute__(self, "_" + item)
-        return object.__getattribute__(self, item)
+def window_offsets(current, total, wrap=False):
+    """The queue offsets the player's playlist should hold, in play order.
 
-    def __del__(self):
-        self._thread_should_stop = True
-        self.looping_thread.join()
-        self.looping_thread = None
+    With wrap (repeat all) the window runs on past the end of the queue into
+    its start, and a queue shorter than the window appears once.
+    """
+    if wrap and total not in (0, UNLIMITED):
+        offsets = []
+        for d in range(-HISTORY, AHEAD + 1):
+            o = (current + d) % total
+            if o not in offsets:
+                offsets.append(o)
+        return offsets
+    return [o for o in range(max(0, current - HISTORY), current + AHEAD + 1) if o < total]
+
+
+def didl_for(track, uri, art_uri=None):
+    """DIDL-Lite for a Plex track, which is what the player shows in its app."""
+    media = track.Media[0] if track.Media else DotMap()
+    codec = str(media.audioCodec or media.container or "").lower()
+    mime = MIME_TYPES.get(codec, "*")
+    seconds = int(track.duration or 0) // 1000
+    duration = f"{seconds // 3600}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+    artist = track.originalTitle or track.grandparentTitle or ""
+    parts = [
+        '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+        'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">',
+        f'<item id="{escape(str(track.ratingKey or ""))}" parentID="{escape(str(track.parentRatingKey or ""))}" '
+        'restricted="1">',
+        f'<dc:title>{escape(str(track.title or ""))}</dc:title>',
+        f'<upnp:artist>{escape(str(artist))}</upnp:artist>',
+        f'<upnp:album>{escape(str(track.parentTitle or ""))}</upnp:album>',
+    ]
+    if track.grandparentTitle:
+        parts.append(f'<upnp:albumArtist>{escape(str(track.grandparentTitle))}</upnp:albumArtist>')
+    if track.index:
+        parts.append(f'<upnp:originalTrackNumber>{track.index}</upnp:originalTrackNumber>')
+    if art_uri:
+        parts.append(f'<upnp:albumArtURI>{escape(art_uri)}</upnp:albumArtURI>')
+    parts.append('<upnp:class>object.item.audioItem.musicTrack</upnp:class>')
+    parts.append(f'<res protocolInfo="http-get:*:{mime}:*" duration="{duration}">{escape(uri)}</res>')
+    parts.append('</item></DIDL-Lite>')
+    return "".join(parts)
+
+
+class LinnState(object):
+    """What the player last reported, from its events."""
+
+    def __init__(self):
+        self.state = None
+        self.volume = None
+        self.muted = None
+        self.elapsed = 0
+        self.duration = 0
+        self.track_id = 0
+        self.id_array = None
+
+
+class WindowEntry(object):
+
+    def __init__(self, linn_id, item_id):
+        self.linn_id = linn_id
+        self.item_id = item_id
 
     def __repr__(self):
-        return f"{self.dlna.name}: state {self.state} {self.elapsed} {self.volume} " \
-               f"{self.muted} {self.current_track_duration} {self.current_uri}"
-
-    async def check(self, client: aiohttp.ClientSession, check_count=0):
-        position_check_count = 1
-        volume_check_count = 12
-        state_check_count = 10
-        muted_check_count = 51
-        checks = []
-        results = []
-        position_info = DotMap()
-        state = DotMap()
-        volume = DotMap()
-        muted = DotMap()
-        if check_count % position_check_count == 0 or self.check_all_next_loop:
-            checks.append(self.dlna.GetPositionInfo(client=client))
-            results.append(position_info)
-        if check_count % state_check_count == 0 or self.state == "TRANSITIONING" or self.check_all_next_loop:
-            checks.append(self.dlna.GetTransportInfo(client=client))
-            results.append(state)
-        if check_count % volume_check_count == 0 or self.check_all_next_loop:
-            checks.append(self.dlna.GetVolume(client=client))
-            results.append(volume)
-        if check_count % muted_check_count == 0:
-            checks.append(self.dlna.GetMute(client=client))
-            results.append(muted)
-        if self.check_all_next_loop:
-            self.check_all_next_loop = False
-        try:
-            for idx, r in enumerate(await asyncio.gather(*checks)):
-                results[idx].result = r
-        except Exception as e:
-            # Deliberately not behind __debug__: the image runs python -OO, and a
-            # silent failure here means position/volume/state stop updating with no
-            # indication anywhere of why.
-            print(f"dlna {self.dlna.name} state loop error {str(e)}")
-        self.begin_change_session()
-        if position_info and position_info.result:
-            position_info = position_info.result
-            # Either may be absent: NOT_IMPLEMENTED is the ordinary answer from
-            # a renderer that does not track position. Keep the last known value
-            # rather than reporting a position of zero that never moves.
-            elapsed = parse_timedelta(position_info.RelTime)
-            if elapsed is not None:
-                self.elapsed = int(elapsed.total_seconds() * 1000)
-            self.current_uri = position_info.TrackURI
-            duration = parse_timedelta(position_info.TrackDuration)
-            if duration is not None:
-                self.current_track_duration = int(duration.total_seconds() * 1000)
-            if not state and not self._changed_state and self.state in ("TRANSITIONING", "PLAYING"):
-                if __debug__:
-                    print(f"dlna {self.dlna.name} no eplased change? retry state")
-                try:
-                    state.result = await self.dlna.GetTransportInfo(client=client)
-                except Exception:
-                    pass
-        if state and state.result:
-            state = state.result
-            self.state = state.CurrentTransportState
-        if volume and volume.result:
-            volume = volume.result
-            volume = int(volume.CurrentVolume)
-            self.volume = convert_volume(volume, self.dlna.volume_max, self.dlna.volume_min, 100, 0, 1)
-        if muted and muted.result:
-            muted = muted.result
-            self.muted = muted.CurrentMute
-        changed_state = self.end_change_session()
-        if changed_state and self.state_change_callback:
-            # if __debug__:
-            #     print(f"{self.dlna.name} check loop {changed_state.toDict()} {self} in thread {current_thread().name}")
-            self.state_change_callback(changed_state)
-
-    @property
-    def loop_interval(self):
-        if datetime.utcnow() - self.last_access_time >= timedelta(seconds=90) \
-                and self.state not in ("PLAYING", "TRANSITIONING"):
-            return 60
-        return 0.8
-
-    async def wait_for_next_loop(self):
-        try:
-            await asyncio.wait_for(self.looping_wait_event.wait(), timeout=self.loop_interval)
-        except Exception:
-            pass
-        self.looping_wait_event.clear()
-
-    async def _check_loop(self):
-        print(f"state loop {self.dlna.name} begin in {current_thread().name}")
-        if self.change_session_lock is None:
-            self.change_session_lock = asyncio.Lock()
-        if self.looping_wait_event is None:
-            self.looping_wait_event = asyncio.Event()
-        async with aiohttp.ClientSession(loop=self.running_loop,
-                                         fallback_charset_resolver=fallback_charset) as client:
-            check_count = 0
-            one_batch_count = 500
-            while not self._thread_should_stop:
-                async with self.change_session_lock:
-                    try:
-                        await self.check(client, check_count=check_count)
-                    except Exception as e:
-                        # One unusable answer from a renderer used to end this
-                        # loop, and update() then discards every change with
-                        # "no running loop": that device reports nothing again
-                        # until the bridge restarts.
-                        print(f"dlna {self.dlna.name} state loop error, continuing: "
-                              f"{e.__class__.__name__} {e}")
-                check_count += 1
-                if check_count > one_batch_count:
-                    check_count = 0
-                await self.wait_for_next_loop()
-        print(f"{self.dlna.name} state loop {self.dlna.name} stopped")
-        self.running_loop = None
-
-    def update(self, state: str = "", uri: str = "", position: str = ""):
-        elapsed = ""
-        if position:
-            parsed = parse_timedelta(position)
-            elapsed = "" if parsed is None else int(parsed.total_seconds() * 1000)
-        if (state == "" or self.state == state) and (uri == "" or self.current_uri == uri) and (elapsed == "" or self.elapsed == elapsed):
-            return
-        if self.running_loop is None:
-            print(f"{self.dlna.name} state update discard due to no running loop {state} {uri} {position}")
-            return
-        if current_thread() == self.looping_thread:
-            self.running_loop.create_task(self.update_in_thread(state=state, uri=uri, elapsed=elapsed))
-        else:
-            asyncio.run_coroutine_threadsafe(self.update_in_thread(state=state, uri=uri, elapsed=elapsed),
-                                             self.running_loop)
-
-    async def update_in_thread(self, state="", uri="", elapsed=""):
-        if state == "":
-            state = self.state
-        if uri == "":
-            uri = self.current_uri
-        if elapsed == "":
-            elapsed = self.elapsed
-        if self.state == state and self.current_uri == uri and self.elapsed == elapsed:
-            return
-        if __debug__:
-            print(f"{self.dlna.name} real update state from sub {state} {uri} {elapsed}")
-        async with self.change_session_lock:
-            if __debug__:
-                print(f"{self.dlna.name} real update state from sub in lock {state} {uri} {elapsed}")
-            self.begin_change_session()
-            self.state = state
-            self.current_uri = uri
-            self.elapsed = elapsed
-            changed = self.end_change_session()
-            if changed and self.state_change_callback:
-                self.state_change_callback(changed)
+        return f"{self.linn_id}:{self.item_id}"
 
 
-class PlexDlnaAdapter(object):
+class PlexLinnAdapter(object):
 
-    def __init__(self, dlna, query: QueryParams = None):
-        print(f"init adapter for {dlna} in thread {current_thread().name}")
-        self.dlna = dlna
+    def __init__(self, device, query: QueryParams = None):
+        print(f"init adapter for {device}")
+        self.device = device
         self.plex_lib = PlexLib()
         if query is not None:
             self.plex_lib.update(query)
         self.queue = None
-        self.state: DlnaState = DlnaState(self, self.state_changed_callback)
-        self._plex_tv_task = None
+        self.state = LinnState()
         self.shuffle = 0
-        self.plex_bind_token = settings.get_token_for_uuid(self.dlna.uuid)
+        self.plex_bind_token = None
         self.no_notice = False
-        self.loop = asyncio.get_running_loop()
         self.wait_state_change_events = []
-        self.delay_stop_state_looping_task: asyncio.Task = None
-        self.waiting_sub = 0
-        self.current_track_info = None
-        # The track an auto advance has already been scheduled away from, so a
-        # second trigger for the same boundary cannot schedule another.
-        self._advanced_from_key = None
-        self._advance_claim_until = 0
-        # When elapsed or state last changed, for _reached_end.
-        self._elapsed_seen_at = None
-        # Until when a STOPPED is reported to Plex as playing; see ADVANCE_GRACE_SECONDS.
-        self._advancing_until = 0
-        # The URI being started and the position it starts from; that track
-        # playing on from there ends the grace early.
-        self._starting_uri = None
-        self._starting_offset = 0
+        self._plex_tv_task = None
+        # The player's playlist, as this adapter filled it, in play order.
+        self.window = []
+        self._volume_max = 100
+        # "playing" or "paused" while a new queue is being loaded, reported to
+        # controllers instead of the stopped state the player passes through.
+        self._loading = None
+        # Seconds into the track at the last Time event, to tell a track that
+        # ran to its end from one that was skipped.
+        self._last_seconds = 0
+        self._lock = asyncio.Lock()
+        device.listeners.append(self.on_event)
 
-    def check_auto_next(self, changed: DotMap):
+    # --- events from the player -------------------------------------------------
+
+    def on_event(self, service, props):
+        changed = set()
+        s = self.state
+        if service == "Playlist":
+            if "TransportState" in props:
+                new = TRANSPORT_STATES.get(props["TransportState"], s.state)
+                if new != s.state:
+                    s.state = new
+                    changed.add("state")
+            if "IdArray" in props:
+                s.id_array = decode_id_array(props["IdArray"])
+            if "Id" in props:
+                new_id = int(props["Id"] or 0)
+                if new_id != s.track_id:
+                    s.track_id = new_id
+                    changed.add("current_uri")
+                    asyncio.create_task(self._on_track_changed(new_id))
+        elif service == "Time":
+            if "Duration" in props:
+                s.duration = int(props["Duration"] or 0) * 1000
+            if "Seconds" in props:
+                seconds = int(props["Seconds"] or 0)
+                if not 0 <= seconds - s.elapsed // 1000 <= 2:
+                    changed.add("elapsed_jump")
+                if seconds:
+                    self._last_seconds = seconds
+                s.elapsed = seconds * 1000
+        elif service == "Volume":
+            if "VolumeMax" in props and int(props["VolumeMax"] or 0) > 0:
+                self._volume_max = int(props["VolumeMax"])
+            if "Volume" in props:
+                s.volume = round(int(props["Volume"] or 0) * 100 / self._volume_max)
+                changed.add("volume")
+            if "Mute" in props:
+                s.muted = "1" if props["Mute"] in ("true", "1") else "0"
+                changed.add("volume")
+        if changed:
+            self._wake(changed)
+
+    async def _on_track_changed(self, linn_id):
+        """The player moved to another track: follow it in the Plex queue, then
+        move the window along."""
+        async with self._lock:
+            entry = self._entry(linn_id=linn_id)
+            if entry is None or self.queue is None:
+                return
+            previous = self._entry(item_id=self._current_item_id())
+            if self.queue.repeat == 1 and previous is not None and previous is not entry \
+                    and self._ran_to_end():
+                # Repeat one: the player went on to the next track as usual,
+                # so send it back to the one that just finished.
+                await self._try("repeat", self.device.action("Playlist", "SeekId", Value=previous.linn_id))
+                return
+            offset = await self._offset_of(entry.item_id)
+            if offset is not None:
+                await self.queue.set_selected_offset(offset)
+            await self._reconcile()
+
+    def _ran_to_end(self):
+        return self.state.duration and self._last_seconds * 1000 >= self.state.duration - 3000
+
+    # --- the window ---------------------------------------------------------------
+
+    def _entry(self, linn_id=None, item_id=None):
+        for e in self.window:
+            if (linn_id is not None and e.linn_id == linn_id) or (item_id is not None and e.item_id == item_id):
+                return e
+        return None
+
+    def _current_item_id(self):
+        if self.queue is None or self.queue.info is None:
+            return None
+        return self.queue.info.playQueueSelectedItemID
+
+    async def _offset_of(self, item_id):
+        for idx, track in enumerate(await self.queue.available_tracks()):
+            if track.playQueueItemID == item_id:
+                return self.queue.start_offset + idx
+        return None
+
+    async def _insert(self, after, track):
+        uri = self.queue.url_for_track(track)
+        thumb = track.thumb or track.parentThumb or track.grandparentThumb
+        art = self.plex_lib.build_url(f"/photo/:/transcode?width=600&height=600&minSize=1&upscale=1&url="
+                                      f"{quote(str(thumb), safe='')}") if thumb else None
+        r = await self.device.action("Playlist", "Insert", AfterId=after, Uri=uri, Metadata=didl_for(track, uri, art))
+        return int(r["NewId"])
+
+    async def _reconcile(self):
+        """Make the player's playlist hold the window around the selected track.
+
+        Called with the lock held. Edits only what differs, and never removes
+        the track that is playing, so playback carries on through it.
+        """
         if self.queue is None:
-            return False
-        if changed.state and changed.state != "PLAYING" and changed.old.state == "TRANSITIONING":
-            return False
-        if self._advance_already_scheduled():
-            return False
-
-        def claim_advance():
-            """Mark this boundary as handled, before anything is awaited.
-
-            Both branches below can fire for the same track ending, from
-            separate state notifications a millisecond apart, and auto_next is
-            handed to another loop rather than run here. Claiming after the
-            await would therefore claim nothing. Seen live as one boundary
-            advancing three times and taking two tracks with it.
-            """
-            self._advanced_from_key = getattr(self.current_track_info, "key", None)
-            self._advance_claim_until = monotonic() + ADVANCE_CLAIM_SECONDS
-            self._advancing_until = monotonic() + ADVANCE_GRACE_SECONDS
-            self._starting_uri = None
-
-        async def auto_next():
-            if self.queue.repeat == 1:
-                await self.play_selected_queue_item()
-            elif self.queue.repeat == 2 and \
-                    (await self.queue.selected_offset()) >= (await self.queue.total_count() - 1) and \
-                    self.shuffle == 0:
-                await self.queue.set_selected_offset(0)
-                await self.play_selected_queue_item()
-            else:
-                await self.next()
-
-        if self.state.current_uri is not None and not changed.state and not changed.uri and self.current_track_info:
-            if (changed.elapsed == 0 < changed.old.elapsed <= self.current_track_info.duration
-                and self._reached_end(changed.old.elapsed, self.current_track_info.duration)) \
-                    or (
-                    changed.elapsed and changed.elapsed > changed.old.elapsed and
-                    self.current_track_info.duration // 1000 * 1000 <= changed.elapsed <= self.current_track_info.duration):
-                self.no_notice = True
-                print(f"auto next stopped {self.state.state}, elapsed: {changed.old.elapsed} -> {changed.elapsed}, "
-                      f"{self.current_track_info.duration}")
-                claim_advance()
-                self.state.update(state="TRANSITIONING", uri=None)
-                asyncio.run_coroutine_threadsafe(auto_next(), self.loop)
-                self.no_notice = False
-                return True
-        elif not changed.uri and changed.old.state == "PLAYING" and changed.state == "STOPPED" \
-                and self.state.current_track_duration > 0 \
-                and self._reached_end(self._furthest_position(changed), self.state.current_track_duration):
-            self.no_notice = True
-            print(f"auto next transitioning {changed.old.state} {changed.state}")
-            claim_advance()
-            self.state.update(state="TRANSITIONING", uri=None)
-            asyncio.run_coroutine_threadsafe(auto_next(), self.loop)
-            self.no_notice = False
-            return True
-        return False
-
-    def _furthest_position(self, changed):
-        """The furthest position known around a change.
-
-        A renderer can reset the position to 0 in the same update as STOPPED,
-        or report the real position only after a 0, so neither the old nor the
-        new value alone is the last real position.
-        """
-        old = changed.old.elapsed if "elapsed" in changed.old else None
-        return max(old or 0, self.state.elapsed or 0)
-
-    def _reached_end(self, last_elapsed, duration):
-        """Whether playback, last seen at last_elapsed, should have got to the end.
-
-        Adds the time played since that reading, which is all PLAYING: any
-        state change resets the clock.
-        """
-        if not duration or last_elapsed is None:
-            return False
-        seen_at = getattr(self, "_elapsed_seen_at", None)
-        played_since = (monotonic() - seen_at) * 1000 if seen_at is not None else 0
-        return duration - (last_elapsed + played_since) <= END_TOLERANCE_MS
-
-    def _new_track_has_started(self):
-        """Whether the track being started is really playing, ending the grace.
-
-        A renderer switching tracks can report PLAYING for the outgoing track,
-        PLAYING for the new URI before it has loaded it, and the old track's
-        position against the new URI, all before going STOPPED to load. Only
-        the new URI playing from just past where it was started counts.
-        """
-        if getattr(self, "_starting_uri", None) is None:
-            return False
-        if self.state.state != "PLAYING" or self.state.current_uri != self._starting_uri:
-            return False
-        start = getattr(self, "_starting_offset", 0)
-        return start < (self.state.elapsed or 0) <= start + ADVANCE_GRACE_SECONDS * 1000
-
-    def _advance_already_scheduled(self):
-        """Whether this track has already been advanced away from.
-
-        Released as soon as another track is selected, so a genuinely short
-        track is never held back; the deadline only covers an advance that
-        never arrived.
-        """
-        if self._advanced_from_key is None:
-            return False
-        if monotonic() >= self._advance_claim_until:
-            self._advanced_from_key = None
-            return False
-        if getattr(self.current_track_info, "key", None) != self._advanced_from_key:
-            self._advanced_from_key = None
-            return False
-        return True
-
-    def state_changed_callback(self, changed_state: DotMap):
-        if self.loop.is_closed():
             return
-        if __debug__ or 'elapsed' not in changed_state.keys() or len(changed_state.keys()) > 2 or \
-                not (0 <= changed_state.elapsed - changed_state.old.elapsed <= 1000):
-            print(f"{self.dlna.name} state change notified {changed_state.toDict()}")
-        n = self.check_auto_next(changed_state)
-        if 'elapsed' in changed_state or 'state' in changed_state:
-            self._elapsed_seen_at = monotonic()
-        if self._new_track_has_started():
-            self._advancing_until = 0
-            self._starting_uri = None
-        if not n:
-            asyncio.run_coroutine_threadsafe(self.state_changed(changed_state), self.loop)
+        current = await self.queue.selected_offset()
+        total = await self.queue.total_count()
+        wanted = [await self.queue.track(o)
+                  for o in window_offsets(current, total, wrap=self.queue.repeat == 2)]
+        wanted_ids = [t.playQueueItemID for t in wanted]
+        playing = self.state.track_id
 
-    async def state_changed(self, changed_state: DotMap):
+        # Tracks removed in the player's own app are gone from its playlist.
+        if self.state.id_array is not None:
+            present = set(self.state.id_array)
+            self.window = [e for e in self.window if e.linn_id in present or e.linn_id == playing]
+
+        async def delete(entry):
+            await self.device.action("Playlist", "DeleteId", Value=entry.linn_id)
+            self.window.remove(entry)
+
+        for e in list(self.window):
+            if e.item_id not in wanted_ids and e.linn_id != playing:
+                await delete(e)
+        # What is left must already be in queue order. If it is not (the queue
+        # was reordered or shuffled), take everything but the playing track out
+        # and put it back in order.
+        kept = [e.item_id for e in self.window if e.item_id in wanted_ids]
+        if kept != [i for i in wanted_ids if i in kept]:
+            for e in list(self.window):
+                if e.linn_id != playing:
+                    await delete(e)
+
+        after = 0
+        for track in wanted:
+            entry = self._entry(item_id=track.playQueueItemID)
+            if entry is None:
+                new_id = await self._insert(after, track)
+                position = next((i + 1 for i, e in enumerate(self.window) if e.linn_id == after), 0)
+                entry = WindowEntry(new_id, track.playQueueItemID)
+                self.window.insert(position, entry)
+            after = entry.linn_id
+
+    async def _load(self, paused=False, offset=0):
+        """Replace the player's playlist with the window around the selected track."""
+        async with self._lock:
+            self._loading = "paused" if paused else "playing"
+            self._wake({"state"})
+            try:
+                await self.device.action("Product", "SetStandby", Value="false")
+                await self.device.action("Product", "SetSourceBySystemName", Value="Playlist")
+                await self.device.action("Playlist", "DeleteAll")
+                self.window = []
+                track = await self.queue.selected_track()
+                # The first track into an empty playlist starts playing by
+                # itself, so it goes in first and the rest around it.
+                linn_id = await self._insert(0, track)
+                self.window = [WindowEntry(linn_id, track.playQueueItemID)]
+                if paused:
+                    try:
+                        await self.device.action("Playlist", "Pause")
+                    except OpenHomeError:
+                        await self.device.action("Playlist", "Stop")
+                elif (await self.device.action("Playlist", "TransportState")).get("Value") == "Stopped":
+                    await self.device.action("Playlist", "SeekId", Value=linn_id)
+                if offset >= 1000:
+                    await self._try("seek", self.device.action("Playlist", "SeekSecondAbsolute",
+                                                               Value=offset // 1000))
+                await self._reconcile()
+            finally:
+                self._loading = None
+                self._wake({"state"})
+
+    async def _try(self, what, coro):
+        try:
+            return await coro
+        except (OpenHomeError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+            print(f"{self.device.name} {what} failed: {e!r}")
+            return None
+
+    async def _respond_within(self, what, coro):
+        """Run a command, but answer the controller after RESPOND_WITHIN seconds
+        even if the player has not finished, rather than leave it spinning."""
+        task = asyncio.create_task(self._try(what, coro))
+        try:
+            await asyncio.wait_for(asyncio.shield(task), RESPOND_WITHIN)
+        except asyncio.TimeoutError:
+            print(f"{self.device.name} {what} still waiting on the player, answering the controller anyway")
+
+    # --- commands from controllers ----------------------------------------------
+
+    async def play_media(self, container_key, key=None, offset=0, paused=False, query_params: QueryParams = None):
+        if query_params is not None:
+            self.plex_lib.update(query_params)
+        self.queue = self.plex_lib.get_queue(container_key)
+        await self.queue.get_info()
+        print(f"{self.device.name} load queue {container_key} at {offset}ms{' paused' if paused else ''}")
+        await self._respond_within("load", self._load(paused=paused, offset=offset))
+
+    async def refresh_queue(self, playQueueID):
+        await self.queue.refresh_queue(playQueueID)
+
+        async def reconcile():
+            async with self._lock:
+                await self._reconcile()
+
+        await self._respond_within("refresh", reconcile())
+        self._wake({"state"})
+
+    async def play(self):
+        current = self._entry(item_id=self._current_item_id())
+        if self.state.track_id == 0 and current is not None:
+            await self._respond_within("play", self.device.action("Playlist", "SeekId", Value=current.linn_id))
+        else:
+            await self._respond_within("play", self.device.action("Playlist", "Play"))
+
+    async def pause(self):
+        await self._respond_within("pause", self.device.action("Playlist", "Pause"))
+
+    async def stop(self):
+        await self._respond_within("stop", self.device.action("Playlist", "Stop"))
+
+    async def next(self):
+        await self._respond_within("next", self.device.action("Playlist", "Next"))
+
+    async def prev(self):
+        if self.state.elapsed > 5000:
+            await self.seek(0)
+        else:
+            await self._respond_within("previous", self.device.action("Playlist", "Previous"))
+
+    async def skip_to_track(self, key):
+        await self.queue.select_track_key(key)
+        entry = self._entry(item_id=self._current_item_id())
+        if entry is not None:
+            await self._respond_within("skip", self.device.action("Playlist", "SeekId", Value=entry.linn_id))
+        else:
+            await self._respond_within("skip", self._load())
+
+    async def seek(self, offset):
+        await self._respond_within("seek", self.device.action("Playlist", "SeekSecondAbsolute",
+                                                              Value=max(0, int(offset)) // 1000))
+
+    async def set_volume(self, volume):
+        value = round(max(0, min(100, volume)) * self._volume_max / 100)
+        await self._respond_within("volume", self.device.action("Volume", "SetVolume", Value=value))
+
+    # --- waiting for changes ----------------------------------------------------
+
+    def _wake(self, changed):
         def wanted(e):
-            if not e['interesting_fields']:
-                return True
-            # `continue` here used to continue this loop rather than move to the
-            # next waiter, so an event interested in two fields that both
-            # changed was queued for removal twice, and the second remove()
-            # raised ValueError out of a task nothing awaits.
-            for f in e['interesting_fields']:
-                if f in changed_state.keys():
-                    return True
-            if "elapsed_jump" in e['interesting_fields']:
-                if "elapsed" in changed_state and not (0 <= changed_state.elapsed - changed_state.old.elapsed <= 1000):
-                    return True
-            return False
+            fields = e['interesting_fields']
+            return not fields or any(f in changed for f in fields)
 
         woken = [e for e in self.wait_state_change_events if wanted(e)]
         for e in woken:
@@ -531,225 +462,16 @@ class PlexDlnaAdapter(object):
         event = asyncio.Event()
         self.wait_state_change_events.append(dict(event=event, interesting_fields=interesting_fields))
         if len(self.wait_state_change_events) > 3:
-            e = self.wait_state_change_events.pop()
+            e = self.wait_state_change_events.pop(0)
             e['event'].set()
         try:
             await asyncio.wait_for(event.wait(), timeout)
-        except asyncio.exceptions.TimeoutError:
+        except asyncio.TimeoutError:
             pass
 
-    async def play_media(self, container_key, key=None, offset=0, paused=False, query_params: QueryParams = None):
-        if query_params is not None:
-            self.plex_lib.update(query_params)
-        self.state.update(uri=None)
-        self.queue = self.plex_lib.get_queue(container_key)
-        await self.queue.get_info()
-        await self.play_selected_queue_item(offset=offset, paused=paused)
-
-    async def play_selected_queue_item(self, offset=0, paused=False):
-        self._advancing_until = 0 if paused else monotonic() + ADVANCE_GRACE_SECONDS
-        self.state.update(state="TRANSITIONING")
-        self.state.check_all_next_loop = True
-        track = await self.queue.selected_track()
-        url = self.queue.url_for_track(track)
-        self._starting_uri = url
-        self._starting_offset = offset
-        print(f"{self.dlna.name} play {url}")
-        if url == self.state.current_uri:
-            self.state.update(uri=None)
-        # Before the round trip, not after: until this is updated the auto
-        # advance claim still points at the track that just ended.
-        self.current_track_info = track
-        await self.dlna.SetAVTransportURI(url)
-        if paused:
-            await self._pause_when_ready()
-        else:
-            await self._start_when_ready()
-        if offset != 0:
-            # After the transport is going, not before. A stopped renderer
-            # offers Play and nothing else, so a Seek issued here used to be
-            # refused outright and resuming a track mid-way never worked.
-            await self._seek_when_allowed(offset)
-
-    async def _start_when_ready(self, timeout=2.0):
-        """Issue Play once the renderer will take it, and not at all if it will not.
-
-        This was a flat one second sleep followed by an unconditional Play. The
-        sleep is too long for a renderer that is ready at once and too short for
-        one that is not, and 701 Transition not available is not retried, so a
-        Play sent at the wrong moment is simply lost.
-
-        A renderer that already started on its own reports Pause and Stop but
-        not Play, which is indistinguishable from "still settling" unless both
-        are read from the same answer. Waiting for Play alone therefore waits
-        out the whole timeout on every renderer that auto-starts, which is
-        slower than the sleep it replaces rather than faster.
-
-        Bounded as a whole rather than per attempt, since one control request to
-        a renderer that is not answering can spend the entire retry budget.
-        """
-        try:
-            actions = await asyncio.wait_for(self._settled_actions(), timeout)
-        except asyncio.TimeoutError:
-            actions = None
-        if actions is None:
-            # The renderer cannot say, or never settled. Fall back to the last
-            # state the bridge saw, which is what it did before.
-            if self.state.state != "PLAYING":
-                await self.play()
-        elif "Play" in actions:
-            await self.play()
-
-    async def _pause_when_ready(self, timeout=2.0):
-        """Pause only a transport that is playing.
-
-        One that is not is already what paused=1 asks for, and answers 701.
-        pause() reports PAUSED_PLAYBACK before issuing the command, so a
-        refused Pause left the bridge claiming a state the renderer was not in.
-        """
-        try:
-            actions = await asyncio.wait_for(self._settled_actions(), timeout)
-        except asyncio.TimeoutError:
-            actions = None
-        if actions is None or "Pause" in actions:
-            await self.pause()
-        else:
-            print(f"{self.dlna.name} nothing to pause, transport is not playing")
-
-    async def _seek_when_allowed(self, offset, timeout=2.0):
-        """Seek once the renderer will accept it.
-
-        Renderers that do not report their actions are asked straight away,
-        which is what happened unconditionally before. One that reports them
-        and never offers Seek is not asked: that can only return 710.
-        """
-        try:
-            await asyncio.wait_for(self._wait_for_action("Seek"), timeout)
-        except asyncio.TimeoutError:
-            print(f"{self.dlna.name} not seeking: transport never offered Seek")
-            return
-        await self.seek(offset)
-
-    async def _wait_for_action(self, action):
-        while True:
-            actions = await self.allowed_actions()
-            if actions is None or action in actions:
-                return
-            await asyncio.sleep(0.2)
-
-    async def _settled_actions(self):
-        """The transport actions once the renderer is startable or already started.
-
-        None when the renderer does not report its actions at all, having first
-        waited the second that the caller used to wait unconditionally.
-        """
-        while True:
-            actions = await self.allowed_actions()
-            if actions is None:
-                await asyncio.sleep(1)
-                return None
-            if actions & {"Play", "Pause"}:
-                return actions
-            await asyncio.sleep(0.2)
-
-    async def refresh_queue(self, playQueueID):
-        await self.queue.refresh_queue(playQueueID)
-        while len(self.wait_state_change_events) > 0:
-            e = self.wait_state_change_events.pop()
-            e['event'].set()
-
-    async def play(self):
-        await self.dlna.Play()
-        self.state.check_all_next_loop = True
-
-    async def stop(self):
-        self._advancing_until = 0
-        self._starting_uri = None
-        self.state.update(state="STOPPED", uri=None)
-        self.current_track_info = None
-        await self.dlna.Stop()
-        self.state.check_all_next_loop = True
-
-    async def pause(self):
-        self.state.update(state="PAUSED_PLAYBACK")
-        await self.dlna.Pause()
-        self.state.check_all_next_loop = True
-
-    async def prev(self):
-        if self.state.elapsed <= 5 * 1000:
-            await self.next(revert=True)
-        else:
-            await self.seek(0)
-
-    async def next(self, revert=False):
-        direction = -1 if revert else 1
-        current_offset = await self.queue.selected_offset()
-        if self.shuffle > 0 and await self.queue.allow_shuffle():
-            current_offset = random.choice(range(await self.queue.total_count()))
-        else:
-            current_offset += direction
-        if current_offset >= await self.queue.total_count() or current_offset < 0:
-            await self.stop()
-            return
-        self.state.update(state="TRANSITIONING")
-        print(f"will play position {current_offset}")
-        await self.queue.set_selected_offset(current_offset)
-        await self.play_selected_queue_item()
-
-    async def skip_to_track(self, key):
-        self.state.update(state="TRANSITIONING")
-        await self.queue.select_track_key(key)
-        await self.play_selected_queue_item()
-
-    async def seek(self, offset):
-        await self.dlna.Seek(str(timedelta(milliseconds=offset)))
-
-    async def get_elapsed(self):
-        position_info = await self.dlna.GetPositionInfo()
-        if position_info is None:
-            return 0
-        t = position_info.RelTime
-        t = parse_timedelta(t)
-        return int(t.total_seconds() * 1000)
-
-    async def get_volume(self):
-        volume = await self.dlna.GetVolume()
-        volume = int(volume.CurrentVolume)
-        return convert_volume(volume, self.dlna.volume_max, self.dlna.volume_min, 100, 0, 1)
-
-    async def set_volume(self, volume):
-        volume = convert_volume(volume, 100, 0, self.dlna.volume_max, self.dlna.volume_min, self.dlna.volume_step)
-        await self.dlna.SetVolume(volume)
-        self.state.check_all_next_loop = True
-
-    async def is_muted(self):
-        mute = await self.dlna.GetMute()
-        return mute.CurrentMute
-
-    async def allowed_actions(self):
-        """Which transport commands the renderer will accept right now.
-
-        Optional, so renderers that do not implement it return None and callers
-        carry on as before rather than reading silence as a refusal.
-        """
-        if not await self.dlna.supports("GetCurrentTransportActions"):
-            return None
-        try:
-            r = await self.dlna.GetCurrentTransportActions()
-        except Exception as e:
-            print(f"{self.dlna.name} could not read transport actions: {e}")
-            return None
-        # control() reports a failed request as None rather than raising
-        if r is None:
-            return None
-        return {a.strip() for a in str(r.Actions or "").split(",") if a.strip()}
+    # --- plex.tv ------------------------------------------------------------------
 
     def start_plex_tv_notify(self):
-        # The handle has to be kept. Nothing cancelled this task, so every
-        # registration left another forever-loop calling plex.tv every 60s
-        # against a dead adapter. That was survivable only while a removed
-        # renderer never came back; now that discovery can re-register one, a
-        # flapping device would leak a task per cycle.
         if self._plex_tv_task is not None and not self._plex_tv_task.done():
             return
         self._plex_tv_task = asyncio.create_task(self._update_plex_tv_connection_loop())
@@ -768,109 +490,58 @@ class PlexDlnaAdapter(object):
             await asyncio.sleep(60)
 
     async def update_plex_tv_connection(self):
-        """Register this renderer's address with plex.tv for every linked user.
+        """Register this player's address with plex.tv for every linked user.
 
         Each Plex Home profile only lists players registered under its own
         token, so one registration per link.
         """
         if not settings.host_ip:
             return
-        links = settings.get_links_for_uuid(self.dlna.uuid)
+        links = settings.get_links_for_uuid(self.device.uuid)
         self.plex_bind_token = links[0]["token"] if links else None
 
         async def register(token):
             try:
-                await g.http.put(f"https://plex.tv/devices/{self.dlna.uuid}?X-Plex-Token={token}",
+                await g.http.put(f"https://plex.tv/devices/{self.device.uuid}?X-Plex-Token={token}",
                                  data={"Connection[][uri]": f"http://{settings.host_ip}:{settings.http_port}"},
-                                 headers=pms_header(self.dlna))
+                                 headers=pms_header(self.device))
             except Exception as e:
                 # One user's failure must not stop the others being registered.
-                print(f"plex.tv registration failed for {self.dlna.name}: {e!r}")
+                print(f"plex.tv registration failed for {self.device.name}: {e!r}")
 
         await asyncio.gather(*[register(link["token"]) for link in links])
 
-    def update_state(self, info):
-        if info.propertyset:
-            info = info.propertyset.property.LastChange.Event.InstanceID
-        else:
-            return
-        state = info.TransportState['@val']
-        uri = info.AVTransportURI['@val']
-        pos = info.RelativeTimePosition['@val']
-        if not state and not uri and not pos:
-            print("ignoring notice no info")
-            return
-        if not state:
-            state = ""
-        if not uri:
-            uri = ""
-        if not pos:
-            pos = ""
-        if __debug__:
-            print(f"{self.dlna.name} update state from sub {state} {uri} {pos}")
-        self.state.update(state=state, uri=uri, position=pos)
+    # --- what controllers and the server are told -------------------------------
 
     @property
     def plex_state(self):
-        if self.state.state is None:
-            return None
-        if self.state.state == "PLAYING":
-            return "playing"
-        if self.state.state in ("STOPPED", "NO_MEDIA_PRESENT") and \
-                monotonic() < getattr(self, "_advancing_until", 0):
-            return "playing"
-        if self.state.state == "STOPPED":
-            return "stopped"
-        if self.state.state == "NO_MEDIA_PRESENT":
-            return "stopped"
-        if self.state.state == "PAUSED_PLAYBACK":
-            return "paused"
-        if self.state.state == "TRANSITIONING":
-            return "playing"
+        if self._loading:
+            return self._loading
+        return PLEX_STATES.get(self.state.state)
 
     async def get_pms_state(self):
-        if self.state is None:
-            return None
         d = await self.get_state()
-        keys = ['state', 'ratingKey', 'key', 'time', 'duration', 'playQueueItemID', 'shuffle', 'repeat', 'containerKey']
-        not_wanted_keys = []
-        for k, _ in d.items():
-            if k not in keys:
-                not_wanted_keys.append(k)
-        for k in not_wanted_keys:
-            del d[k]
+        keys = ['state', 'ratingKey', 'key', 'time', 'duration', 'playQueueItemID', 'shuffle', 'repeat',
+                'containerKey']
+        d = {k: v for k, v in d.items() if k in keys}
         d['X-Plex-Token'] = self.plex_lib.token
         return d
 
     async def get_state(self):
-        # No `self.state == "STOPPED"` clause here. One was written, but
-        # self.state is a DlnaState and defines no __eq__, so it never once
-        # matched and a stopped player has always answered with full metadata.
-        # Making it work now would change what every controller receives on
-        # stop, which is not a change to make blind, so the long-standing
-        # behaviour stays and the dead clause goes.
-        if self.state is None or self.queue is None:
+        if self.queue is None:
             return {}
-        lib_info = self.plex_lib.get_info()
         shuffle = self.shuffle
         if shuffle > 0 and not await self.queue.allow_shuffle():
             shuffle = 0
         track_info = await self.queue.get_track_info()
-        time = clamp_elapsed(self.state.elapsed, track_info.get('duration'))
-        volume = self.state.volume
-        mute = self.state.muted
         state = {
             'state': self.plex_state,
-            'time': time,
-            'volume': volume,
-            'mute': mute,
+            'time': clamp_elapsed(self.state.elapsed, track_info.get('duration')),
+            'volume': self.state.volume,
+            'mute': self.state.muted,
             'shuffle': shuffle,
             'repeat': self.queue.repeat
         }
         state.update(track_info)
-        state.update(lib_info)
+        state.update(self.plex_lib.get_info())
         return state
-
-    def __del__(self):
-        self.state._thread_should_stop = True
-        del self.state

@@ -6,10 +6,14 @@ from settings import settings
 SSDP_BROADCAST_PORT = 1900
 SSDP_BROADCAST_ADDR = "239.255.255.250"
 
+# Only OpenHome players answer this, so printers, light bridges and the
+# renderers' plain UPnP AV devices never have their descriptions fetched.
+SEARCH_TARGET = "urn:av-openhome-org:service:Playlist:1"
+
 SSDP_BROADCAST_PARAMS = [
     "M-SEARCH * HTTP/1.1",
     "HOST: {0}:{1}".format(SSDP_BROADCAST_ADDR, SSDP_BROADCAST_PORT),
-    "MAN: \"ssdp:discover\"", "MX: 10", "ST: ssdp:all", "", ""]
+    "MAN: \"ssdp:discover\"", "MX: 10", f"ST: {SEARCH_TARGET}", "", ""]
 SSDP_BROADCAST_MSG = "\r\n".join(SSDP_BROADCAST_PARAMS)
 
 
@@ -18,7 +22,7 @@ SEND_INTERVAL_SECS = 30
 
 def get_protocol(discover):
 
-    class DlnaProtocol(object):
+    class SsdpProtocol(object):
 
         def __init__(self):
             self.transport = None
@@ -28,7 +32,7 @@ def get_protocol(discover):
         def connection_made(self, transport):
             self.transport = transport
             self.is_connected = True
-            print("dlna discover connected")
+            print("openhome discover connected")
             asyncio.create_task(self.send_loop())
 
         async def send_loop(self):
@@ -40,7 +44,7 @@ def get_protocol(discover):
                     self.transport.sendto(SSDP_BROADCAST_MSG.encode("UTF-8"),
                                           (SSDP_BROADCAST_ADDR, SSDP_BROADCAST_PORT))
                 except Exception as e:
-                    print(f"dlna discover broadcast failed {e.__class__.__name__} {e}")
+                    print(f"openhome discover broadcast failed {e.__class__.__name__} {e}")
                 await asyncio.sleep(SEND_INTERVAL_SECS)
 
         def datagram_received(self, data, addr):
@@ -68,10 +72,10 @@ def get_protocol(discover):
             self.is_connected = False
             self.transport = None
 
-    return DlnaProtocol
+    return SsdpProtocol
 
 
-class DlnaDiscover(object):
+class SsdpDiscover(object):
 
     def __init__(self, new_device_callback):
         self.new_device_callback = new_device_callback
@@ -107,7 +111,11 @@ class DlnaDiscover(object):
         except Exception as e:
             print(f"socket reuse failed {e}")
 
-        self.socket.bind(("", SSDP_BROADCAST_PORT + 10))
+        # Any free port: answers to an M-SEARCH come back to the port it was sent
+        # from. A fixed port shared with another SSDP client on the same host
+        # (such as plexdlnaplayer) would have the kernel hand some of our
+        # answers to it.
+        self.socket.bind(("", 0))
         self.socket.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 4)
         self.socket.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, socket.inet_aton(SSDP_BROADCAST_ADDR) +
                                socket.inet_aton('0.0.0.0'))

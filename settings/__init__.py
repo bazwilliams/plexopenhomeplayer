@@ -6,7 +6,7 @@ import json
 class Settings(BaseSettings):
     http_port = 32488
     host_ip: str = None
-    product = "Plex DLNA Player"
+    product = "PlexLinn"
     aliases: str = ""
     # Only register these renderers, as `uuid,name,ip` - empty means all.
     only_devices: str = ""

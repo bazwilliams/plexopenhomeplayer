@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-import plex.adapters as pa  # noqa: F401  (import first; dlna imports it back)
+import plex.adapters as pa  # noqa: F401
 import plex.plexserver as ps
 from settings import settings
 
@@ -58,8 +58,8 @@ class LinksTest(unittest.TestCase):
         settings.set_token_for_uuid("u1", "old")
         settings.add_link_for_uuid("u1", "louise-tok", "Louise")
         put = mock.Mock(side_effect=lambda *a, **k: asyncio.sleep(0))
-        adapter = pa.PlexDlnaAdapter.__new__(pa.PlexDlnaAdapter)
-        adapter.dlna = mock.Mock(uuid="u1", model="Plex DLNA Player", name="Amp")
+        adapter = pa.PlexLinnAdapter.__new__(pa.PlexLinnAdapter)
+        adapter.device = mock.Mock(uuid="u1", model="PlexLinn", name="Amp")
         with mock.patch.object(settings, "host_ip", "10.0.0.2"), \
                 mock.patch.object(pa.g, "http", mock.Mock(put=put)):
             asyncio.run(adapter.update_plex_tv_connection())
@@ -77,8 +77,8 @@ class LinksTest(unittest.TestCase):
                 raise OSError("plex.tv unreachable")
             done.append(url)
 
-        adapter = pa.PlexDlnaAdapter.__new__(pa.PlexDlnaAdapter)
-        adapter.dlna = mock.Mock(uuid="u1", model="Plex DLNA Player", name="Amp")
+        adapter = pa.PlexLinnAdapter.__new__(pa.PlexLinnAdapter)
+        adapter.device = mock.Mock(uuid="u1", model="PlexLinn", name="Amp")
         with mock.patch.object(settings, "host_ip", "10.0.0.2"), \
                 mock.patch.object(pa.g, "http", mock.Mock(put=put)):
             asyncio.run(adapter.update_plex_tv_connection())

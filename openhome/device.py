@@ -1,0 +1,205 @@
+import asyncio
+import base64
+import html
+import re
+import struct
+from urllib.parse import urljoin, urlparse
+from xml.sax.saxutils import escape
+
+import aiohttp
+
+from settings import settings
+from utils import g
+
+OPENHOME_PREFIX = "urn:av-openhome-org:service:"
+
+# What PlexLinn needs from a player: Playlist holds the window, Time and Info
+# report progress and the current track, Product selects the Playlist source,
+# Volume does volume and mute. All five are evented, which is what lets PlexLinn
+# follow the player without polling it.
+REQUIRED_SERVICES = ("Product", "Playlist", "Time", "Info", "Volume")
+EVENTED_SERVICES = REQUIRED_SERVICES
+
+SUBSCRIBE_SECONDS = 300
+
+# Linn players can stop answering control requests for 20 seconds or more
+# while still playing and still sending events, so a request is given that long
+# before it counts as failed. Requests are not retried: an Insert that was
+# applied but whose answer was lost would add the track twice.
+CONTROL_TIMEOUT = 30
+
+devices = []
+
+
+class OpenHomeError(Exception):
+    pass
+
+
+def decode_id_array(value):
+    """Playlist.IdArray: base64 of big-endian 32-bit track ids."""
+    raw = base64.b64decode(value or "")
+    return list(struct.unpack(f">{len(raw) // 4}I", raw[:len(raw) // 4 * 4]))
+
+
+def parse_properties(body: str):
+    """The properties of a GENA event, as {name: value}.
+
+    OpenHome events carry each state variable as its own element, unlike the
+    LastChange document UPnP AV uses. An empty value can arrive self-closed.
+    """
+    props = {k: html.unescape(v) for k, v in
+             re.findall(r"<e:property>\s*<(\w+)>(.*?)</\1>\s*</e:property>", body, re.S)}
+    for k in re.findall(r"<e:property>\s*<(\w+)\s*/>\s*</e:property>", body):
+        props.setdefault(k, "")
+    return props
+
+
+def parse_response(body: str):
+    """A SOAP response's output arguments: its only unprefixed elements."""
+    return {k: html.unescape(v) for k, v in re.findall(r"<(\w+)>([^<]*)</\1>", body)}
+
+
+class OpenHomeDevice(object):
+
+    def __init__(self, location_url):
+        self.location_url = location_url
+        self.name = None
+        self.model = settings.product
+        self.uuid = None
+        self.ip = None
+        self.services = {}
+        # Called as listener(service, properties) for every event received.
+        self.listeners = []
+        self._sids = {}
+        self._subscribe_task = None
+
+    async def get_data(self):
+        if self.services:
+            return
+        async with g.http.get(self.location_url, timeout=aiohttp.ClientTimeout(total=10)) as response:
+            response.raise_for_status()
+            xml = await response.text()
+        udn = re.search(r"<UDN>\s*uuid:([^<\s]+)", xml)
+        name = re.search(r"<friendlyName>([^<]*)", xml)
+        services = {}
+        for block in re.findall(r"<service>(.*?)</service>", xml, re.S):
+            service_type = re.search(r"<serviceType>\s*([^<\s]+)", block)
+            if not service_type or not service_type.group(1).startswith(OPENHOME_PREFIX):
+                continue
+            control = re.search(r"<controlURL>\s*([^<\s]+)", block)
+            event = re.search(r"<eventSubURL>\s*([^<\s]+)", block)
+            services[service_type.group(1).split(":")[-2]] = dict(
+                type=service_type.group(1),
+                control=urljoin(self.location_url, control.group(1)) if control else None,
+                event=urljoin(self.location_url, event.group(1)) if event else None)
+        missing = [s for s in REQUIRED_SERVICES if s not in services]
+        if not udn or not name or missing:
+            raise OpenHomeError(f"not an OpenHome player {self.location_url}"
+                                + (f", missing {', '.join(missing)}" if missing else ""))
+        self.uuid = udn.group(1)
+        self.ip = urlparse(self.location_url).hostname
+        self.name = settings.dlna_name_alias(self.uuid, html.unescape(name.group(1)), self.ip)
+        self.services = services
+
+    async def action(self, service: str, action: str, **args):
+        """Invoke an action and return its output arguments."""
+        s = self.services[service]
+        body = "".join(f"<{k}>{escape(str(v))}</{k}>" for k, v in args.items())
+        envelope = ('<?xml version="1.0" encoding="utf-8"?>'
+                    '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+                    's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>'
+                    f'<u:{action} xmlns:u="{s["type"]}">{body}</u:{action}></s:Body></s:Envelope>')
+        headers = {"Content-Type": 'text/xml; charset="utf-8"', "SOAPACTION": f'"{s["type"]}#{action}"'}
+        async with g.http.post(s["control"], data=envelope.encode("utf-8"), headers=headers,
+                               timeout=aiohttp.ClientTimeout(total=CONTROL_TIMEOUT)) as response:
+            text = await response.text()
+            if response.status != 200:
+                reason = re.search(r"<errorDescription>([^<]*)", text)
+                raise OpenHomeError(f"{self.name} {service}.{action} failed {response.status}"
+                                    + (f": {reason.group(1)}" if reason else ""))
+        return parse_response(text)
+
+    def callback_url(self, service):
+        return f"http://{settings.host_ip}:{settings.http_port}/openhome/callback/{self.uuid}/{service}"
+
+    def start(self):
+        if self._subscribe_task is None or self._subscribe_task.done():
+            self._subscribe_task = asyncio.create_task(self._subscribe_loop(), name=f"openhome sub {self.name}")
+
+    async def _subscribe_loop(self):
+        while True:
+            await asyncio.gather(*[self._subscribe(s) for s in EVENTED_SERVICES])
+            await asyncio.sleep(SUBSCRIBE_SECONDS // 2)
+
+    async def _subscribe(self, service):
+        """Subscribe, or renew the existing subscription, to one service's events."""
+        if not settings.host_ip:
+            return
+        sid = self._sids.get(service)
+        headers = {"TIMEOUT": f"Second-{SUBSCRIBE_SECONDS}"}
+        if sid:
+            headers["SID"] = sid
+        else:
+            headers.update({"CALLBACK": f"<{self.callback_url(service)}>", "NT": "upnp:event"})
+        try:
+            async with g.http.request("SUBSCRIBE", self.services[service]["event"], headers=headers,
+                                      timeout=aiohttp.ClientTimeout(total=CONTROL_TIMEOUT)) as response:
+                if response.status == 412 and sid:
+                    # The player has forgotten the subscription (it restarted,
+                    # or a renewal came too late): start a new one.
+                    self._sids.pop(service, None)
+                    return await self._subscribe(service)
+                response.raise_for_status()
+                self._sids[service] = response.headers.get("SID")
+        except Exception as e:
+            # Start again from scratch next time round rather than renew a
+            # subscription that may no longer exist.
+            self._sids.pop(service, None)
+            print(f"{self.name} {service} subscribe failed, retrying: {e!r}")
+
+    def on_event(self, service, body: str):
+        props = parse_properties(body)
+        for listener in list(self.listeners):
+            try:
+                listener(service, props)
+            except Exception as e:
+                print(f"{self.name} {service} event handler error {e!r}")
+
+    async def close(self):
+        if self._subscribe_task is not None:
+            self._subscribe_task.cancel()
+            self._subscribe_task = None
+
+        async def unsubscribe(service, sid):
+            try:
+                async with g.http.request("UNSUBSCRIBE", self.services[service]["event"], headers={"SID": sid},
+                                          timeout=aiohttp.ClientTimeout(total=5)):
+                    pass
+            except Exception:
+                pass
+
+        await asyncio.gather(*[unsubscribe(s, sid) for s, sid in self._sids.items() if sid])
+        self._sids.clear()
+
+    def __str__(self):
+        return self.name
+
+    def __repr__(self):
+        return f"OpenHome Device {self.name} {self.ip}"
+
+    def __eq__(self, other):
+        return isinstance(other, OpenHomeDevice) and self.uuid == other.uuid
+
+    def __hash__(self):
+        return hash(self.uuid)
+
+
+async def get_device_data():
+    await asyncio.gather(*[device.get_data() for device in devices], return_exceptions=True)
+
+
+async def get_device_by_uuid(uuid):
+    for device in devices:
+        if device.uuid == uuid:
+            return device
+    return None

@@ -1,7 +1,7 @@
 import re
 from time import monotonic
 
-from dlna.dlna_device import DlnaDevice
+from openhome import OpenHomeDevice
 from utils import pms_header, xml2dict, g
 
 PINS = 'https://plex.tv/api/v2/pins'
@@ -23,7 +23,7 @@ _pins = {}
 PIN_LIFETIME_SECONDS = 14 * 60
 
 
-async def _raise_for_status(response, device: DlnaDevice):
+async def _raise_for_status(response, device: OpenHomeDevice):
     # plex.tv explains a rejection in the body (e.g. "X-Plex-Client-Identifier is
     # missing"), which raise_for_status() throws away.
     if response.ok:
@@ -48,7 +48,7 @@ def forget_pin(uuid):
     _pins.pop(uuid, None)
 
 
-async def pin_for(device: DlnaDevice):
+async def pin_for(device: OpenHomeDevice):
     """The renderer's current PIN, asking plex.tv for one only if it has none."""
     pin = cached_pin(device.uuid)
     if pin is None:
@@ -58,14 +58,14 @@ async def pin_for(device: DlnaDevice):
     return pin
 
 
-async def get_pin(device: DlnaDevice):
+async def get_pin(device: OpenHomeDevice):
     async with g.http.post(PINS, headers=pms_header(device)) as p:
         await _raise_for_status(p, device)
         d = xml2dict(await p.text())
         return d.pin['@code'], d.pin['@id']
 
 
-async def get_user_title(token, device: DlnaDevice):
+async def get_user_title(token, device: OpenHomeDevice):
     """The Plex user (Home profile) a token belongs to, or None if unknown."""
     try:
         async with g.http.get(USER, headers={**pms_header(device), 'X-Plex-Token': token}) as p:
@@ -78,7 +78,7 @@ async def get_user_title(token, device: DlnaDevice):
         return None
 
 
-async def check_pin(pin_id, device: DlnaDevice):
+async def check_pin(pin_id, device: OpenHomeDevice):
     async with g.http.get(CHECKPINS.format(pin_id=pin_id), headers=pms_header(device)) as p:
         await _raise_for_status(p, device)
         d = xml2dict(await p.text())

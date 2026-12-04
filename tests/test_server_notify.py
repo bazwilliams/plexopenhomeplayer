@@ -2,7 +2,7 @@ import asyncio
 import unittest
 from unittest import mock
 
-import plex.adapters as pa  # noqa: F401  (import first; dlna imports it back)
+import plex.adapters as pa  # noqa: F401
 import plex.subscribe as ps
 
 

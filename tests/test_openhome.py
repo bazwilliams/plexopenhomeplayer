@@ -1,0 +1,436 @@
+import asyncio
+import base64
+import struct
+import unittest
+from unittest import mock
+
+from dotmap import DotMap
+
+import plex.adapters as pa
+import openhome.device as od
+
+
+def id_array(*ids):
+    return base64.b64encode(struct.pack(f">{len(ids)}I", *ids)).decode()
+
+
+class ParsingTest(unittest.TestCase):
+
+    def test_event_properties(self):
+        body = ('<?xml version="1.0"?><e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0">'
+                '<e:property><Id>78</Id></e:property>'
+                '<e:property><TransportState>Playing</TransportState></e:property>'
+                '<e:property><Metadata>&lt;dc:title&gt;A &amp;amp; B&lt;/dc:title&gt;</Metadata></e:property>'
+                '<e:property><Uri/></e:property></e:propertyset>')
+        self.assertEqual(od.parse_properties(body), {
+            "Id": "78", "TransportState": "Playing", "Metadata": "<dc:title>A &amp; B</dc:title>", "Uri": ""})
+
+    def test_id_array(self):
+        self.assertEqual(od.decode_id_array(id_array(84, 85, 4000000000)), [84, 85, 4000000000])
+        self.assertEqual(od.decode_id_array(""), [])
+
+    def test_response_arguments(self):
+        body = ('<?xml version="1.0"?><s:Envelope xmlns:s="x"><s:Body><u:InsertResponse xmlns:u="y">'
+                '<NewId>78</NewId></u:InsertResponse></s:Body></s:Envelope>')
+        self.assertEqual(od.parse_response(body), {"NewId": "78"})
+
+
+DESCRIPTION = """<?xml version="1.0"?><root><device><friendlyName>Linn Living Room</friendlyName>
+<UDN>uuid:4c494e4e-0026-0f21-e768-01357060013f</UDN><serviceList>{services}</serviceList></device></root>"""
+
+
+def service(name, event=True):
+    return (f"<service><serviceType>urn:av-openhome-org:service:{name}:1</serviceType>"
+            f"<controlURL>/dev/{name}/control</controlURL>"
+            + (f"<eventSubURL>/dev/{name}/event</eventSubURL>" if event else "<eventSubURL/>")
+            + "</service>")
+
+
+class FakeResponse:
+    def __init__(self, text="", status=200, headers=None):
+        self._text, self.status, self.headers = text, status, headers or {}
+        self.ok = status < 400
+
+    async def text(self):
+        return self._text
+
+    def raise_for_status(self):
+        if not self.ok:
+            raise RuntimeError(f"HTTP {self.status}")
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+
+class DeviceDescriptionTest(unittest.TestCase):
+
+    def _device(self, services):
+        d = od.OpenHomeDevice("http://10.0.0.5:55178/x/device.xml")
+        http = mock.Mock(get=lambda *a, **k: FakeResponse(DESCRIPTION.format(services=services)))
+        with mock.patch.object(od.g, "http", http):
+            asyncio.run(d.get_data())
+        return d
+
+    def test_an_openhome_player_is_read(self):
+        d = self._device("".join(service(s) for s in ("Product", "Playlist", "Time", "Info", "Volume"))
+                         + service("Pins", event=False))
+        self.assertEqual((d.uuid, d.name, d.ip), ("4c494e4e-0026-0f21-e768-01357060013f", "Linn Living Room",
+                                                  "10.0.0.5"))
+        self.assertEqual(d.services["Playlist"]["control"], "http://10.0.0.5:55178/dev/Playlist/control")
+        self.assertIsNone(d.services["Pins"]["event"])
+
+    def test_a_device_without_a_playlist_is_not_a_player(self):
+        """The renderers' plain UPnP AV devices answer the same search."""
+        with self.assertRaises(od.OpenHomeError):
+            self._device("".join(service(s) for s in ("Product", "Time", "Info", "Volume")))
+
+
+class SubscriptionTest(unittest.TestCase):
+
+    def _device(self):
+        d = od.OpenHomeDevice("http://10.0.0.5/x.xml")
+        d.name, d.uuid = "Amp", "u1"
+        d.services = {s: dict(type=s, control=f"http://10.0.0.5/{s}/c", event=f"http://10.0.0.5/{s}/e")
+                      for s in od.EVENTED_SERVICES}
+        return d
+
+    def test_a_failed_subscribe_is_tried_again_from_scratch(self):
+        d = self._device()
+        d._sids["Time"] = "uuid:old"
+        calls = []
+
+        def request(method, url, headers=None, **k):
+            calls.append(headers)
+            if len(calls) == 1:
+                raise ConnectionError("player went away")
+            return FakeResponse(headers={"SID": "uuid:new"})
+
+        with mock.patch.object(od.settings, "host_ip", "10.0.0.2"), \
+                mock.patch.object(od.g, "http", mock.Mock(request=request)):
+            asyncio.run(d._subscribe("Time"))
+            self.assertNotIn("Time", d._sids)
+            asyncio.run(d._subscribe("Time"))
+        self.assertEqual(calls[0]["SID"], "uuid:old")
+        self.assertIn("CALLBACK", calls[1])
+        self.assertEqual(d._sids["Time"], "uuid:new")
+
+    def test_a_forgotten_subscription_is_replaced(self):
+        d = self._device()
+        d._sids["Time"] = "uuid:old"
+        answers = [FakeResponse(status=412), FakeResponse(headers={"SID": "uuid:new"})]
+        with mock.patch.object(od.settings, "host_ip", "10.0.0.2"), \
+                mock.patch.object(od.g, "http", mock.Mock(request=lambda *a, **k: answers.pop(0))):
+            asyncio.run(d._subscribe("Time"))
+        self.assertEqual(d._sids["Time"], "uuid:new")
+
+
+class WindowOffsetsTest(unittest.TestCase):
+
+    def test_at_the_start(self):
+        self.assertEqual(pa.window_offsets(0, 100), [0, 1, 2, 3, 4, 5, 6])
+
+    def test_in_the_middle(self):
+        self.assertEqual(pa.window_offsets(10, 100), list(range(7, 17)))
+
+    def test_near_the_end(self):
+        self.assertEqual(pa.window_offsets(98, 100), [95, 96, 97, 98, 99])
+
+    def test_endless_queue(self):
+        self.assertEqual(pa.window_offsets(5, pa.UNLIMITED), list(range(2, 12)))
+
+    def test_repeat_all_runs_on_into_the_start(self):
+        self.assertEqual(pa.window_offsets(98, 100, wrap=True), [95, 96, 97, 98, 99, 0, 1, 2, 3, 4])
+
+    def test_repeat_all_short_queue_appears_once(self):
+        self.assertEqual(sorted(pa.window_offsets(1, 4, wrap=True)), [0, 1, 2, 3])
+
+
+def track(i):
+    return DotMap(playQueueItemID=1000 + i, key=f"/library/metadata/{i}", ratingKey=str(i), title=f"T{i}",
+                  grandparentTitle="Artist", parentTitle="Album", duration=200000,
+                  Media=[DotMap(audioCodec="flac", Part=[DotMap(key=f"/library/parts/{i}/file.flac")])])
+
+
+class FakeQueue:
+    """The parts of PlayQueue the adapter uses, over a fixed list of tracks."""
+
+    def __init__(self, n=20, selected=0):
+        self.tracks = [track(i) for i in range(n)]
+        self.start_offset = 0
+        self.repeat = 0
+        self.info = DotMap(playQueueID=1, playQueueSelectedItemID=self.tracks[selected].playQueueItemID,
+                           playQueueSelectedItemOffset=selected)
+
+    async def selected_offset(self):
+        return self.info.playQueueSelectedItemOffset
+
+    async def set_selected_offset(self, offset):
+        self.info.playQueueSelectedItemOffset = offset
+        self.info.playQueueSelectedItemID = self.tracks[offset].playQueueItemID
+
+    async def total_count(self):
+        return len(self.tracks)
+
+    async def track(self, offset):
+        return self.tracks[offset]
+
+    async def available_tracks(self):
+        return self.tracks
+
+    async def selected_track(self):
+        return self.tracks[self.info.playQueueSelectedItemOffset]
+
+    async def select_track_key(self, key):
+        for i, t in enumerate(self.tracks):
+            if t.key == key:
+                await self.set_selected_offset(i)
+
+    async def get_track_info(self):
+        t = await self.selected_track()
+        return {'duration': t.duration, 'key': t.key, 'playQueueItemID': t.playQueueItemID}
+
+    async def allow_shuffle(self):
+        return True
+
+    def url_for_track(self, t):
+        return f"http://pms{t.Media[0].Part[0].key}?X-Plex-Token=tok"
+
+
+class FakePlayer:
+    """A player's Playlist service, enough to check what the adapter makes it hold."""
+
+    def __init__(self):
+        self.name, self.uuid, self.model = "Amp", "u1", "PlexLinn"
+        self.listeners = []
+        self.playlist = []
+        self.uris = {}
+        self.next_id = 100
+        self.calls = []
+        self.transport = "Playing"
+
+    async def action(self, service, action, **args):
+        self.calls.append((action, args.get("Value", args.get("AfterId"))))
+        if action == "DeleteAll":
+            self.playlist = []
+        elif action == "Insert":
+            self.next_id += 1
+            after = args["AfterId"]
+            self.playlist.insert(self.playlist.index(after) + 1 if after else 0, self.next_id)
+            self.uris[self.next_id] = args["Uri"]
+            return {"NewId": str(self.next_id)}
+        elif action == "DeleteId":
+            self.playlist.remove(args["Value"])
+        elif action == "TransportState":
+            return {"Value": self.transport}
+        return {}
+
+    def held(self):
+        """The Plex track numbers in the playlist, in order."""
+        return [int(self.uris[i].split("/parts/")[1].split("/")[0]) for i in self.playlist]
+
+
+def adapter(queue=None):
+    player = FakePlayer()
+    a = pa.PlexLinnAdapter(player)
+    a.queue = queue or FakeQueue()
+    a.plex_lib.protocol, a.plex_lib.address, a.plex_lib.port = "http", "pms", 32400
+    return a, player
+
+
+def event(a, service, **props):
+    a.on_event(service, {k: str(v) for k, v in props.items()})
+
+
+class WindowTest(unittest.TestCase):
+
+    def test_loading_puts_the_window_around_the_selected_track(self):
+        async def run():
+            a, player = adapter(FakeQueue(selected=5))
+            await a._load()
+            return a, player
+
+        a, player = asyncio.run(run())
+        self.assertEqual(player.held(), [2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+        # The selected track goes in first, into the empty playlist, so it is
+        # the one that starts.
+        self.assertEqual(player.calls[3], ("Insert", 0))
+        self.assertEqual(player.uris[player.playlist[3]], "http://pms/library/parts/5/file.flac?X-Plex-Token=tok")
+
+    def test_the_window_follows_the_player_and_the_queue_follows_it(self):
+        async def run():
+            a, player = adapter(FakeQueue(selected=5))
+            await a._load()
+            player.calls.clear()
+            playing = player.playlist[4]  # track 6
+            event(a, "Playlist", Id=playing)
+            await asyncio.sleep(0.01)
+            async with a._lock:
+                pass
+            return a, player
+
+        a, player = asyncio.run(run())
+        self.assertEqual(a.queue.info.playQueueSelectedItemOffset, 6)
+        self.assertEqual(player.held(), [3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+        self.assertEqual([c[0] for c in player.calls], ["DeleteId", "Insert"])
+
+    def test_the_end_of_the_queue_is_not_padded(self):
+        async def run():
+            a, player = adapter(FakeQueue(n=8, selected=6))
+            await a._load()
+            return player
+
+        self.assertEqual(asyncio.run(run()).held(), [3, 4, 5, 6, 7])
+
+    def test_a_reordered_queue_is_reordered_around_the_playing_track(self):
+        async def run():
+            a, player = adapter(FakeQueue(selected=5))
+            await a._load()
+            event(a, "Playlist", Id=player.playlist[3])
+            await asyncio.sleep(0.01)
+            q = a.queue
+            # Shuffle everything after the playing track.
+            q.tracks = q.tracks[:6] + list(reversed(q.tracks[6:]))
+            async with a._lock:
+                await a._reconcile()
+            return a, player
+
+        a, player = asyncio.run(run())
+        self.assertEqual(player.held(), [2, 3, 4, 5, 19, 18, 17, 16, 15, 14])
+
+    def test_the_playing_track_is_never_removed(self):
+        async def run():
+            a, player = adapter(FakeQueue(selected=5))
+            await a._load()
+            playing = player.playlist[3]
+            event(a, "Playlist", Id=playing)
+            await asyncio.sleep(0.01)
+            # The playing track has gone from the Plex queue.
+            del a.queue.tracks[5]
+            async with a._lock:
+                await a._reconcile()
+            return playing, player
+
+        playing, player = asyncio.run(run())
+        self.assertIn(playing, player.playlist)
+
+    def test_tracks_removed_in_the_players_app_are_forgotten(self):
+        async def run():
+            a, player = adapter(FakeQueue(selected=5))
+            await a._load()
+            removed = player.playlist[8]
+            player.playlist.remove(removed)
+            event(a, "Playlist", IdArray=id_array(*player.playlist))
+            async with a._lock:
+                await a._reconcile()
+            return player
+
+        self.assertEqual(asyncio.run(run()).held(), [2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+
+    def test_repeat_one_goes_back_when_a_track_runs_to_its_end(self):
+        async def run():
+            a, player = adapter(FakeQueue(selected=5))
+            await a._load()
+            first = player.playlist[3]
+            event(a, "Playlist", Id=first)
+            await asyncio.sleep(0.01)
+            a.queue.repeat = 1
+            event(a, "Time", Duration=200, Seconds=199)
+            player.calls.clear()
+            event(a, "Playlist", Id=player.playlist[4])
+            await asyncio.sleep(0.01)
+            async with a._lock:
+                pass
+            return first, player
+
+        first, player = asyncio.run(run())
+        self.assertEqual(player.calls, [("SeekId", first)])
+
+    def test_a_paused_load_is_paused(self):
+        async def run():
+            a, player = adapter(FakeQueue(selected=5))
+            await a._load(paused=True, offset=30500)
+            return player
+
+        calls = asyncio.run(run()).calls
+        self.assertIn(("Pause", None), calls)
+        self.assertIn(("SeekSecondAbsolute", 30), calls)
+
+
+class ReportingTest(unittest.TestCase):
+
+    def test_states(self):
+        async def run():
+            a, _ = adapter()
+            seen = []
+            for s in ("Buffering", "Playing", "Paused", "Stopped"):
+                event(a, "Playlist", TransportState=s)
+                seen.append(a.plex_state)
+            return seen
+
+        self.assertEqual(asyncio.run(run()), ["playing", "playing", "paused", "stopped"])
+
+    def test_loading_hides_the_stop_the_player_passes_through(self):
+        async def run():
+            a, player = adapter()
+            seen = []
+            orig = player.action
+
+            async def action(service, name, **args):
+                if name == "DeleteAll":
+                    event(a, "Playlist", TransportState="Stopped")
+                    seen.append(a.plex_state)
+                return await orig(service, name, **args)
+
+            player.action = action
+            await a._load()
+            event(a, "Playlist", TransportState="Stopped")
+            seen.append(a.plex_state)
+            return seen
+
+        self.assertEqual(asyncio.run(run()), ["playing", "stopped"])
+
+    def test_volume_is_scaled_to_percent(self):
+        async def run():
+            a, player = adapter()
+            event(a, "Volume", VolumeMax=80, Volume=40, Mute="false")
+            await a.set_volume(50)
+            return a, player
+
+        a, player = asyncio.run(run())
+        self.assertEqual((a.state.volume, a.state.muted), (50, "0"))
+        self.assertEqual(player.calls[-1], ("SetVolume", 40))
+
+    def test_play_after_stop_starts_the_selected_track(self):
+        async def run():
+            a, player = adapter(FakeQueue(selected=5))
+            await a._load()
+            event(a, "Playlist", Id=0, TransportState="Stopped")
+            await asyncio.sleep(0.01)
+            player.calls.clear()
+            await a.play()
+            return a, player
+
+        a, player = asyncio.run(run())
+        self.assertEqual(player.calls, [("SeekId", a._entry(item_id=1005).linn_id)])
+
+    def test_a_stalled_player_does_not_hold_up_the_controller(self):
+        async def run():
+            a, player = adapter()
+
+            async def stalled(*args, **kwargs):
+                await asyncio.sleep(1)
+
+            player.action = stalled
+            with mock.patch.object(pa, "RESPOND_WITHIN", 0.05):
+                start = asyncio.get_running_loop().time()
+                await a.pause()
+                return asyncio.get_running_loop().time() - start
+
+        self.assertLess(asyncio.run(run()), 0.5)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -5,8 +5,8 @@ import unittest
 from unittest import mock
 
 import plex.plexserver as ps
-from dlna.discover import DlnaDiscover, get_protocol
-from dlna.dlna_device import DlnaDevice
+from openhome.discover import SsdpDiscover, get_protocol
+from openhome.device import OpenHomeDevice
 
 
 class DiscoveryDedupeTest(unittest.TestCase):
@@ -25,7 +25,7 @@ class DiscoveryDedupeTest(unittest.TestCase):
             seen.append(url)
             return accept(url)
 
-        return DlnaDiscover(cb), seen
+        return SsdpDiscover(cb), seen
 
     def test_an_accepted_url_is_offered_again(self):
         d, seen = self._discover(lambda url: True)
@@ -56,7 +56,7 @@ class DiscoveryDedupeTest(unittest.TestCase):
             await asyncio.sleep(0)
             return False
 
-        d = DlnaDiscover(slow_reject)
+        d = SsdpDiscover(slow_reject)
 
         async def burst():
             await asyncio.gather(*[d.on_new_device("http://hue/desc.xml")
@@ -88,7 +88,7 @@ class RegisterKnownDevicesTest(unittest.TestCase):
     def setUp(self):
         self._devices = list(ps.devices)
         self._settings = ps.settings
-        self._on_new = ps.on_new_dlna_device
+        self._on_new = ps.on_new_device
         self.probed = []
 
         # Settings is a pydantic v1 BaseSettings, which refuses attribute
@@ -105,12 +105,12 @@ class RegisterKnownDevicesTest(unittest.TestCase):
         async def fake_on_new(url):
             self.probed.append(url)
 
-        ps.on_new_dlna_device = fake_on_new
+        ps.on_new_device = fake_on_new
 
     def tearDown(self):
         ps.devices[:] = self._devices
         ps.settings = self._settings
-        ps.on_new_dlna_device = self._on_new
+        ps.on_new_device = self._on_new
 
     def _run(self):
         asyncio.run(ps.register_known_devices(quiet=True))
@@ -147,7 +147,7 @@ class RegisterKnownDevicesTest(unittest.TestCase):
             if "dead" in url:
                 raise OSError("connection refused")
 
-        ps.on_new_dlna_device = flaky
+        ps.on_new_device = flaky
         ps.settings.urls = ["http://dead/desc.xml", "http://amp/desc.xml"]
         ps.devices[:] = []
         self._run()
@@ -169,7 +169,7 @@ class SsdpPacketTest(unittest.TestCase):
         async def cb(url):
             seen.append(url)
 
-        d = DlnaDiscover(cb)
+        d = SsdpDiscover(cb)
         proto = get_protocol(d)()
         return proto, seen
 
@@ -188,53 +188,6 @@ class SsdpPacketTest(unittest.TestCase):
         self.assertEqual(seen, [])
 
 
-
-class SubscribeLoopSurvivesTest(unittest.TestCase):
-    """A renderer leaving the network used to kill its own resubscribe loop.
-
-    subscribe raised out of loop_subscribe, and because service.subscribed was
-    left True, loop_subscribe returned early for good. Seen in production as an
-    unretrieved ClientConnectorError, after which that renderer sent no more
-    events for the life of the process.
-    """
-
-    class FakeService:
-        def __init__(self):
-            self.subscribed = False
-
-    def _device(self, subscribe):
-        d = DlnaDevice.__new__(DlnaDevice)
-        d.name = "Fake"
-        service = self.FakeService()
-        d._get_service = lambda service_type=None: service
-        d.subscribe = subscribe
-        return d, service
-
-    def test_a_failed_subscribe_does_not_end_the_loop(self):
-        attempts = []
-
-        async def subscribe(service_type=None, timeout_sec=120):
-            attempts.append(1)
-            if len(attempts) == 1:
-                raise ConnectionError("renderer left the network")
-
-        d, service = self._device(subscribe)
-
-        async def scenario():
-            sleeps = []
-
-            async def stop_after_two(_):
-                sleeps.append(1)
-                if len(sleeps) >= 2:
-                    service.subscribed = False
-
-            with mock.patch.object(asyncio, "sleep", new=stop_after_two):
-                await d.loop_subscribe(timeout_sec=2)
-
-        asyncio.run(scenario())
-        self.assertEqual(len(attempts), 2, "the loop stopped at the first failure")
-
-
 class ConcurrentRegistrationTest(unittest.TestCase):
     """The remembered-device probe and discovery offer the same URL at once at
     startup; the renderer must still be registered only once."""
@@ -247,15 +200,15 @@ class ConcurrentRegistrationTest(unittest.TestCase):
             self.uuid, self.name, self.ip = "u1", "Amp", "1.2.3.4"
 
         async def run():
-            with mock.patch.object(DlnaDevice, "get_data", fake_get_data), \
+            with mock.patch.object(OpenHomeDevice, "get_data", fake_get_data), \
                     mock.patch.object(ps, "devices", []) as devs, \
                     mock.patch.object(type(ps.settings), "remember_device"), \
                     mock.patch.object(ps, "adapter_by_device"), \
                     mock.patch.object(ps, "PlexGDM"), \
-                    mock.patch.object(DlnaDevice, "loop_subscribe", mock.AsyncMock()):
-                await asyncio.gather(ps.on_new_dlna_device("http://amp/desc.xml"),
-                                     ps.on_new_dlna_device("http://amp/desc.xml"),
-                                     ps.on_new_dlna_device("http://amp/other.xml"))
+                    mock.patch.object(OpenHomeDevice, "start"):
+                await asyncio.gather(ps.on_new_device("http://amp/desc.xml"),
+                                     ps.on_new_device("http://amp/desc.xml"),
+                                     ps.on_new_device("http://amp/other.xml"))
                 registered.extend(devs)
 
         asyncio.run(run())
@@ -271,8 +224,8 @@ class UnreachableRendererTest(unittest.TestCase):
             raise error
 
         async def run():
-            d = DlnaDiscover(ps.on_new_dlna_device)
-            with mock.patch.object(DlnaDevice, "get_data", failing_get_data), \
+            d = SsdpDiscover(ps.on_new_device)
+            with mock.patch.object(OpenHomeDevice, "get_data", failing_get_data), \
                     mock.patch.object(ps, "devices", []):
                 await d.on_new_device("http://linn/desc.xml")
             return d.device_locations

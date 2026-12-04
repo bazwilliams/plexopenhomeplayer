@@ -2,12 +2,11 @@ from fastapi import FastAPI, Request, Header, Query, HTTPException, Form
 from fastapi.responses import Response, RedirectResponse
 import uvicorn
 
-from dlna import get_device_by_uuid, get_device_data, DlnaDiscover, devices
+from openhome import get_device_by_uuid, get_device_data, SsdpDiscover, devices, OpenHomeDevice
 from plex.subscribe import sub_man
-from utils import plex_server_response_headers, xml2dict, timeline_poll_headers, g, fallback_charset
+from utils import plex_server_response_headers, timeline_poll_headers, g, fallback_charset
 from settings import settings
 import asyncio
-from dlna.dlna_device import DlnaDevice
 from plex.adapters import adapter_by_device
 from plex.gdm import PlexGDM
 from fastapi.templating import Jinja2Templates
@@ -29,8 +28,8 @@ s = plex_server
 _registering = set()
 
 
-async def on_new_dlna_device(location_url):
-    """Register a renderer. Returns False when the URL is not one, so discovery
+async def on_new_device(location_url):
+    """Register a player. Returns False when the URL is not one, so discovery
     can stop offering it on every sweep."""
     for d in devices:
         if d.location_url == location_url:
@@ -43,8 +42,7 @@ async def on_new_dlna_device(location_url):
         return True
     _registering.add(location_url)
     try:
-        print(f"got new dlna deviec location url {location_url}")
-        device = DlnaDevice(location_url)
+        device = OpenHomeDevice(location_url)
         try:
             await device.get_data()
         except (asyncio.TimeoutError, aiohttp.ClientError) as e:
@@ -66,18 +64,19 @@ async def on_new_dlna_device(location_url):
     if not settings.device_allowed(device.uuid, device.name, device.ip):
         print(f"skipping {device.name}, excluded by ONLY_DEVICES/IGNORE_DEVICES")
         return False
-    print(f"got new dlna device from {device.name}")
+    print(f"found {device.name} at {device.ip}")
     settings.remember_device(device.uuid, device.name, device.location_url)
-    asyncio.create_task(device.loop_subscribe(), name=f"dlna sub {device.name}")
     devices.append(device)
+    # The adapter first, so it is listening before the first events arrive.
     adapter = adapter_by_device(device)
+    device.start()
     adapter.start_plex_tv_notify()
     gdm = PlexGDM(device)
     gdm.run()
     return True
 
 
-dlna_discover = DlnaDiscover(on_new_dlna_device)
+discover = SsdpDiscover(on_new_device)
 
 
 async def register_known_devices(quiet=False):
@@ -96,11 +95,11 @@ async def register_known_devices(quiet=False):
     if not urls:
         return
     if not quiet:
-        print(f"trying {len(urls)} remembered dlna device(s)")
+        print(f"trying {len(urls)} remembered player(s)")
 
     async def probe(url):
         try:
-            await on_new_dlna_device(url)
+            await on_new_device(url)
         except Exception as e:
             if not quiet:
                 print(f"remembered device {url} not reachable: {e}")
@@ -121,7 +120,7 @@ def guess_host_ip(request: Request):
         asyncio.create_task(adapter.update_plex_tv_connection())
 
 
-async def build_response(content: str, device: DlnaDevice = None, target_uuid: str = None, status_code: int = 200,
+async def build_response(content: str, device: OpenHomeDevice = None, target_uuid: str = None, status_code: int = 200,
                          headers=None):
     if device is None and target_uuid is None:
         raise Exception("device and target uuid cannot both be none")
@@ -146,7 +145,7 @@ async def build_response(content: str, device: DlnaDevice = None, target_uuid: s
 async def on_startup():
     g.http = aiohttp.ClientSession(fallback_charset_resolver=fallback_charset)
     asyncio.create_task(register_known_devices(), name="known devices")
-    await dlna_discover.discover()
+    await discover.discover()
     asyncio.create_task(sub_man.start())
     await get_device_data()
 
@@ -154,12 +153,9 @@ async def on_startup():
 @s.on_event("shutdown")
 async def on_shutdown():
     sub_man.stop()
-    stop_tasks = []
-    for device in devices:
-        adapter = adapter_by_device(device)
-        stop_tasks.append(adapter.stop())
-        stop_tasks.append(device.remove_self())
-    await asyncio.gather(*stop_tasks)
+    # Players are left playing: the window in their playlist carries on, and
+    # the next start picks them up again.
+    await asyncio.gather(*[device.close() for device in devices])
     if g.http:
         await g.http.close()
 
@@ -235,13 +231,11 @@ async def link_device(request: Request,
     return RedirectResponse("/", status_code=303)
 
 
-@s.api_route("/dlna/callback/{uuid}", methods=["NOTIFY"])
-async def dlna_subscribe(request: Request, uuid: str):
-    adapter = adapter_by_device(await get_device_by_uuid(uuid))
-    b = await request.body()
-    info = xml2dict(b)
-    if adapter is not None:
-        adapter.update_state(info)
+@s.api_route("/openhome/callback/{uuid}/{service}", methods=["NOTIFY"])
+async def openhome_event(request: Request, uuid: str, service: str):
+    device = await get_device_by_uuid(uuid)
+    if device is not None:
+        device.on_event(service, (await request.body()).decode("utf-8", errors="replace"))
     return ""
 
 
@@ -433,7 +427,6 @@ async def timeline_poll(request: Request,
     device = await get_device_by_uuid(target_uuid)
     if device is None:
         raise HTTPException(404, f"device not found {target_uuid}")
-    asyncio.create_task(device.loop_subscribe())
     adapter = adapter_by_device(device)
     if wait == 1:
         await adapter.wait_for_event(settings.plex_notify_interval * 20, interesting_fields=[
