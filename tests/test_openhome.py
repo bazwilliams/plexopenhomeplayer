@@ -37,6 +37,38 @@ class AccessLogTest(unittest.TestCase):
         self.assertIn("/player/playback/playMedia", record.getMessage())
 
 
+class PlexAddressTest(unittest.TestCase):
+    """Observed live 2026-12-04: Plexamp on a phone gave the server's IPv6
+    plex.direct name, the Linn could not fetch the tracks, and sat stopped."""
+
+    HASH = "27f3dbf01b8946ee921b3589eefc4d27"
+
+    def _url(self, address, lan=None, force_http=False):
+        lib = pa.PlexLib()
+        lib.protocol, lib.address, lib.port, lib.token = "https", address, 32400, "tok"
+        with mock.patch.object(pa.settings, "plex_lan_address", lan), \
+                mock.patch.object(pa.settings, "force_http", force_http):
+            return lib.build_url("/library/parts/1/file.flac")
+
+    def test_an_ipv6_name_becomes_the_ipv4_name_keeping_https(self):
+        self.assertEqual(self._url(f"fd13-d3de-bcbb-4246-a2b3-ccff-fee1-7af4.{self.HASH}.plex.direct", "192.168.1.166"),
+                         f"https://192-168-1-166.{self.HASH}.plex.direct:32400/library/parts/1/file.flac?X-Plex-Token=tok")
+
+    def test_an_ipv4_name_is_left_alone(self):
+        address = f"10-0-0-14.{self.HASH}.plex.direct"
+        self.assertEqual(self._url(address, "192.168.1.166"),
+                         f"https://{address}:32400/library/parts/1/file.flac?X-Plex-Token=tok")
+
+    def test_nothing_changes_without_a_lan_address(self):
+        address = f"fd13-d3de-bcbb-4246-a2b3-ccff-fee1-7af4.{self.HASH}.plex.direct"
+        self.assertIn(address, self._url(address))
+
+    def test_force_http_still_uses_the_lan_address(self):
+        self.assertEqual(self._url(f"fd13-d3de-bcbb-4246-a2b3-ccff-fee1-7af4.{self.HASH}.plex.direct", "192.168.1.166",
+                                   force_http=True),
+                         "http://192.168.1.166:32400/library/parts/1/file.flac?X-Plex-Token=tok")
+
+
 class ParsingTest(unittest.TestCase):
 
     def test_event_properties(self):

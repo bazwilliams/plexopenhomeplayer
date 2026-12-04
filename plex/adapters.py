@@ -42,6 +42,15 @@ class PlexLib(object):
                 # renderer can fetch without being told the address to use.
                 print(f"FORCE_HTTP is set but no LAN address can be derived from "
                       f"{address}; set PLEX_LAN_ADDRESS to the server's LAN address")
+        elif address and address.endswith(".plex.direct") and settings.plex_lan_address:
+            # A controller on IPv6 names the server by its IPv6 address, and
+            # players that only do IPv4 (Linn among them) then cannot fetch
+            # anything from it. The same plex.direct name for the LAN IPv4
+            # address keeps https, as the certificate covers every name under
+            # the server's hash.
+            head, rest = address.split(".", 1)
+            if not (head.count("-") == 3 and head.replace("-", "").isdigit()):
+                address = f"{settings.plex_lan_address.replace('.', '-')}.{rest}"
         url = f"{protocol}://{address}:{self.port}{resource}"
         if token:
             if "?" in resource:

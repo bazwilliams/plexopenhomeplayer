@@ -41,7 +41,8 @@ services:
     restart: unless-stopped
     network_mode: host
     environment:
-      - HOST_IP=192.168.1.10   # this machine's address on your LAN
+      - HOST_IP=192.168.1.10           # this machine's address on your LAN
+      - PLEX_LAN_ADDRESS=192.168.1.20  # your Plex server's IPv4 address on your LAN
     volumes:
       - ./plexopenhomeplayer:/config
 ```
@@ -90,7 +91,7 @@ Settings are environment variables. Usually only `HOST_IP` is needed.
 | `ALIASES` | Names to show instead of the players' own, as `uuid:name,ip:name,original name:name` | none |
 | `LOCATION_URL` | A single player's description URL, to use instead of discovery | none |
 | `FORCE_HTTP` | Give players plain `http://` links to the Plex server instead of `https://….plex.direct`, for players that can't fetch https. The token is then sent unencrypted on your LAN | `false` |
-| `PLEX_LAN_ADDRESS` | The Plex server's LAN address, used with `FORCE_HTTP` when it can't be worked out from the plex.direct name (such as over IPv6) | none |
+| `PLEX_LAN_ADDRESS` | The Plex server's IPv4 LAN address. When a controller names the server by its IPv6 address, players are given the IPv4 one instead, still over https: many OpenHome players, Linn included, can't fetch over IPv6. Also used with `FORCE_HTTP` | none |
 | `CONFIG_PATH` | Where links (`data.json`) and sessions (`sessions.json`) are stored | `/config` in Docker |
 
 Players are found by searching for the OpenHome Playlist service, so other UPnP
