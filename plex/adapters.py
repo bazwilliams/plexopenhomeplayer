@@ -250,6 +250,10 @@ class PlexLinnAdapter(object):
         # since its events lag behind; the tidy-up must not delete them again.
         self._deleted = set()
         self._lock = asyncio.Lock()
+        # Set once a restart's session has been resumed (or found absent), so
+        # controllers are not answered from an adapter that knows nothing yet.
+        self._ready = asyncio.Event()
+        self._ignoring_stops = False
         device.listeners.append(self.on_event)
 
     # --- events from the player -------------------------------------------------
@@ -263,6 +267,8 @@ class PlexLinnAdapter(object):
                 if new != s.state:
                     s.state = new
                     changed.add("state")
+                    if new != "STOPPED":
+                        self._ignoring_stops = False
             if "IdArray" in props:
                 s.id_array = decode_id_array(props["IdArray"])
                 present = set(s.id_array)
@@ -436,6 +442,28 @@ class PlexLinnAdapter(object):
         has moved on to something else, such as an album started from its own
         app, the session is dropped and its playlist left alone.
         """
+        try:
+            await self._restore_session()
+        finally:
+            self._ready.set()
+
+    async def wait_ready(self, timeout=5):
+        """Wait, briefly, until a restart's session is resumed and the player
+        has reported its state.
+
+        Until then the adapter would report the player stopped, and a
+        controller that thinks it is playing answers that with stop: seen
+        live, a restart of this app stopped the music that way.
+        """
+        deadline = monotonic() + timeout
+        try:
+            await asyncio.wait_for(self._ready.wait(), timeout)
+        except asyncio.TimeoutError:
+            return
+        while self.state.state is None and monotonic() < deadline:
+            await self.wait_for_event(deadline - monotonic(), interesting_fields=["state"])
+
+    async def _restore_session(self):
         session = settings.get_session(self.device.uuid)
         if not session:
             return
@@ -635,8 +663,22 @@ class PlexLinnAdapter(object):
     async def pause(self):
         await self._respond_within("pause", self.device.action("Playlist", "Pause"))
 
-    async def stop(self):
+    async def stop(self, source=None):
+        """Stop, unless the player is already stopped with nothing loading.
+
+        Controllers can send stop about once a second for a minute (seen live
+        when one Plexamp took a queue over from another), and passing each one
+        on made the player flap.
+        """
+        redundant = self.state.state == "STOPPED" and not self._loading
         self._loading = None
+        if redundant:
+            if not self._ignoring_stops:
+                print(f"{self.device.name} already stopped, ignoring repeated stop from {source}")
+                self._ignoring_stops = True
+            return
+        print(f"{self.device.name} stop from {source}: player {self.state.state}, "
+              f"elapsed {self.state.elapsed // 1000}s")
         await self._respond_within("stop", self.device.action("Playlist", "Stop"))
 
     async def next(self):

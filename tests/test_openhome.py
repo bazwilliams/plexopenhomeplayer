@@ -833,6 +833,39 @@ class ReportingTest(unittest.TestCase):
 
         self.assertEqual([c for c in asyncio.run(run()).calls if c[0] == "DeleteId"], [])
 
+    def test_repeated_stops_reach_the_player_once(self):
+        """Observed live 2026-12-04: a Plexamp sent stop about once a second
+        for a minute, and passing each on made the player flap."""
+        async def run():
+            a, player = adapter()
+            event(a, "Playlist", TransportState="Playing")
+            await a.stop(source="phone")
+            event(a, "Playlist", TransportState="Stopped")
+            for _ in range(5):
+                await a.stop(source="phone")
+            event(a, "Playlist", TransportState="Playing")
+            await a.stop(source="phone")
+            return [c for c in player.calls if c[0] == "Stop"]
+
+        self.assertEqual(len(asyncio.run(run())), 2)
+
+    def test_controllers_wait_until_a_restart_has_resumed(self):
+        """Observed live 2026-12-04: answered as stopped before the player's
+        state was known, a Plexamp sent stop and the music stopped."""
+        async def run():
+            a, player = adapter()
+            waiter = asyncio.create_task(a.wait_ready(timeout=2))
+            await asyncio.sleep(0.05)
+            early = waiter.done()
+            a._ready.set()
+            await asyncio.sleep(0.05)
+            before_state = waiter.done()
+            event(a, "Playlist", TransportState="Playing")
+            await asyncio.wait_for(waiter, 1)
+            return early, before_state
+
+        self.assertEqual(asyncio.run(run()), (False, False))
+
     def test_volume_is_scaled_to_percent(self):
         async def run():
             a, player = adapter()

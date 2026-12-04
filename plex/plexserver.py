@@ -109,6 +109,13 @@ async def register_known_devices(quiet=False):
     await asyncio.gather(*[probe(u) for u in urls])
 
 
+async def ready_adapter(device, query_params=None):
+    """The device's adapter, once it is ready to answer controllers."""
+    adapter = adapter_by_device(device, query_params)
+    await adapter.wait_ready()
+    return adapter
+
+
 def guess_host_ip(request: Request):
     if settings.host_ip is not None:
         return
@@ -278,7 +285,7 @@ async def play_media(request: Request,
     device = await get_device_by_uuid(target_uuid)
     if device is None:
         raise HTTPException(404)
-    adapter = adapter_by_device(device, request.query_params)
+    adapter = await ready_adapter(device, request.query_params)
     if type_ == "music":
         await adapter.play_media(containerKey, key=key, offset=offset, paused=paused, query_params=request.query_params)
     else:
@@ -295,7 +302,7 @@ async def refresh_play_queue(commandID: int,
     device = await get_device_by_uuid(target_uuid)
     if device is None:
         raise HTTPException(404)
-    adapter = adapter_by_device(device)
+    adapter = await ready_adapter(device)
     await adapter.refresh_queue(playQueueID)
     return await build_response("", device=device)
 
@@ -309,7 +316,7 @@ async def play(commandID: int,
     device = await get_device_by_uuid(target_uuid)
     if device is None:
         raise HTTPException(404)
-    adapter = adapter_by_device(device)
+    adapter = await ready_adapter(device)
     if type_ == "music":
         await adapter.play()
     else:
@@ -326,7 +333,7 @@ async def pause(commandID: int,
     device = await get_device_by_uuid(target_uuid)
     if device is None:
         raise HTTPException(404)
-    adapter = adapter_by_device(device)
+    adapter = await ready_adapter(device)
     if type_ == "music":
         await adapter.pause()
     return await build_response("", device=device)
@@ -342,10 +349,8 @@ async def stop(request: Request,
     sub_man.update_command_id(target_uuid, client_uuid, commandID)
     if type_ == "music":
         device = await get_device_by_uuid(target_uuid)
-        adapter = adapter_by_device(device)
-        print(f"stop from {client_uuid} for {device.name}: renderer {adapter.state.state}, "
-              f"reported {adapter.plex_state}, elapsed {adapter.state.elapsed}")
-        await adapter.stop()
+        adapter = await ready_adapter(device)
+        await adapter.stop(source=client_uuid)
     return await build_response(XML_OK, target_uuid=target_uuid)
 
 
@@ -359,7 +364,7 @@ async def next_(commandID: int,
         device = await get_device_by_uuid(target_uuid)
         if device is None:
             raise HTTPException(404, f"device not found {target_uuid}")
-        adapter = adapter_by_device(device)
+        adapter = await ready_adapter(device)
         await adapter.next()
     return await build_response("", target_uuid=target_uuid)
 
@@ -374,7 +379,7 @@ async def prev(commandID: int,
         device = await get_device_by_uuid(target_uuid)
         if device is None:
             raise HTTPException(404, f"device not found {target_uuid}")
-        adapter = adapter_by_device(device)
+        adapter = await ready_adapter(device)
         await adapter.prev()
     return await build_response("", target_uuid=target_uuid)
 
@@ -390,7 +395,7 @@ async def seek(commandID: int,
         device = await get_device_by_uuid(target_uuid)
         if device is None:
             raise HTTPException(404, f"device not found {target_uuid}")
-        adapter = adapter_by_device(device)
+        adapter = await ready_adapter(device)
         await adapter.seek(offset)
     return await build_response("", target_uuid=target_uuid)
 
@@ -406,7 +411,7 @@ async def skip_to(commandID: int,
         device = await get_device_by_uuid(target_uuid)
         if device is None:
             raise HTTPException(404, f"device not found {target_uuid}")
-        adapter = adapter_by_device(device)
+        adapter = await ready_adapter(device)
         await adapter.skip_to_track(key)
     return await build_response("", target_uuid=target_uuid)
 
@@ -424,7 +429,7 @@ async def set_parameters(commandID: int,
         device = await get_device_by_uuid(target_uuid)
         if device is None:
             raise HTTPException(404, f"device not found {target_uuid}")
-        adapter = adapter_by_device(device)
+        adapter = await ready_adapter(device)
         if shuffle is not None:
             adapter.shuffle = shuffle
         if repeat is not None:
@@ -446,7 +451,7 @@ async def timeline_poll(request: Request,
     device = await get_device_by_uuid(target_uuid)
     if device is None:
         raise HTTPException(404, f"device not found {target_uuid}")
-    adapter = adapter_by_device(device)
+    adapter = await ready_adapter(device)
     if wait == 1:
         await adapter.wait_for_event(settings.plex_notify_interval * 20, interesting_fields=[
             'state', 'volume', 'current_uri', 'elapsed_jump'])
