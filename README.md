@@ -1,7 +1,12 @@
 # Plex Openhome Player
 
-Play your Plex music on [OpenHome](http://www.openhome.org/) players, such as Linn
-streamers, from Plexamp or any other Plex app, using the player's own playlist.
+**The glue between Plexamp and your Linn.** Pick your streamer in Plexamp, hit
+play, and the music plays straight from the Linn's own playlist: gapless,
+instantly responsive, with artwork in the Linn app, and carrying on even when
+your phone goes to sleep.
+
+It works with any [OpenHome](http://www.openhome.org/) player, Linn or
+otherwise, and any Plex app that can cast to a player.
 
 Each player shows up in Plexamp's player list as a Plex player. Start an album or
 playlist and the player plays it itself, gaplessly, while its own app (Linn App,
