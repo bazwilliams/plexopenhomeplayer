@@ -494,8 +494,7 @@ class PlexLinnAdapter(object):
                 # still list them.
                 self._deleted = set(self.state.id_array or [])
                 track = await self.queue.selected_track()
-                # The first track into an empty playlist starts playing by
-                # itself, so it goes in first and the rest around it.
+                # The selected track goes in first and the rest around it.
                 linn_id = await self._insert(0, track)
                 self.window = [WindowEntry(linn_id, track.playQueueItemID)]
                 self._loading_id = linn_id
@@ -504,7 +503,10 @@ class PlexLinnAdapter(object):
                         await self.device.action("Playlist", "Pause")
                     except OpenHomeError:
                         await self.device.action("Playlist", "Stop")
-                elif (await self.device.action("Playlist", "TransportState")).get("Value") == "Stopped":
+                else:
+                    # Always, rather than counting on the player to start the
+                    # first track of an empty playlist by itself: one seen
+                    # buffering a moment later had not, and sat stopped.
                     await self.device.action("Playlist", "SeekId", Value=linn_id)
                 if offset >= 1000:
                     await self._try("seek", self.device.action("Playlist", "SeekSecondAbsolute",

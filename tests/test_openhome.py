@@ -488,6 +488,18 @@ class WindowTest(unittest.TestCase):
         first, player = asyncio.run(run())
         self.assertEqual(player.calls, [("SeekId", first)])
 
+    def test_a_load_starts_the_selected_track_itself(self):
+        """Observed live 2026-12-04: a player that had not started the first
+        track of its emptied playlist by itself sat stopped after a load."""
+        async def run():
+            a, player = adapter(FakeQueue(selected=5))
+            player.transport = "Buffering"
+            await a._load()
+            return a, player
+
+        a, player = asyncio.run(run())
+        self.assertIn(("SeekId", a._entry(item_id=1005).linn_id), player.calls)
+
     def test_a_paused_load_is_paused(self):
         async def run():
             a, player = adapter(FakeQueue(selected=5))
