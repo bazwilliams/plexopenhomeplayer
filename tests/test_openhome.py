@@ -70,7 +70,7 @@ class DeviceDescriptionTest(unittest.TestCase):
     def _device(self, services):
         d = od.OpenHomeDevice("http://10.0.0.5:55178/x/device.xml")
         http = mock.Mock(get=lambda *a, **k: FakeResponse(DESCRIPTION.format(services=services)))
-        with mock.patch.object(od.g, "http", http):
+        with mock.patch.object(od, "session", lambda: http):
             asyncio.run(d.get_data())
         return d
 
@@ -86,6 +86,18 @@ class DeviceDescriptionTest(unittest.TestCase):
         """The renderers' plain UPnP AV devices answer the same search."""
         with self.assertRaises(od.OpenHomeError):
             self._device("".join(service(s) for s in ("Product", "Time", "Info", "Volume")))
+
+
+class SessionTest(unittest.TestCase):
+
+    def test_connections_to_players_are_not_reused(self):
+        async def run():
+            s = od.session()
+            closed = s.connector.force_close
+            await s.close()
+            return closed
+
+        self.assertTrue(asyncio.run(run()))
 
 
 class SubscriptionTest(unittest.TestCase):
@@ -109,7 +121,7 @@ class SubscriptionTest(unittest.TestCase):
             return FakeResponse(headers={"SID": "uuid:new"})
 
         with mock.patch.object(od.settings, "host_ip", "10.0.0.2"), \
-                mock.patch.object(od.g, "http", mock.Mock(request=request)):
+                mock.patch.object(od, "session", lambda: mock.Mock(request=request)):
             asyncio.run(d._subscribe("Time"))
             self.assertNotIn("Time", d._sids)
             asyncio.run(d._subscribe("Time"))
@@ -146,7 +158,7 @@ class SubscriptionTest(unittest.TestCase):
         d._sids["Time"] = "uuid:old"
         answers = [FakeResponse(status=412), FakeResponse(headers={"SID": "uuid:new"})]
         with mock.patch.object(od.settings, "host_ip", "10.0.0.2"), \
-                mock.patch.object(od.g, "http", mock.Mock(request=lambda *a, **k: answers.pop(0))):
+                mock.patch.object(od, "session", lambda: mock.Mock(request=lambda *a, **k: answers.pop(0))):
             asyncio.run(d._subscribe("Time"))
         self.assertEqual(d._sids["Time"], "uuid:new")
 

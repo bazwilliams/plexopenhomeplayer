@@ -9,7 +9,6 @@ from xml.sax.saxutils import escape
 import aiohttp
 
 from settings import settings
-from utils import g
 
 OPENHOME_PREFIX = "urn:av-openhome-org:service:"
 
@@ -31,6 +30,22 @@ RETRY_SECONDS = 15
 CONTROL_TIMEOUT = 30
 
 devices = []
+
+_session = None
+
+
+def session():
+    """The HTTP session for talking to players, one connection per request.
+
+    Linn players stop serving a kept-alive connection while leaving it open,
+    so a request sent on a reused connection waits unread until it times out,
+    while a fresh connection is answered at once. Seen live: a playlist load
+    stuck for 30 seconds behind 649 unread bytes.
+    """
+    global _session
+    if _session is None or _session.closed:
+        _session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(force_close=True))
+    return _session
 
 
 class OpenHomeError(Exception):
@@ -78,7 +93,7 @@ class OpenHomeDevice(object):
     async def get_data(self):
         if self.services:
             return
-        async with g.http.get(self.location_url, timeout=aiohttp.ClientTimeout(total=10)) as response:
+        async with session().get(self.location_url, timeout=aiohttp.ClientTimeout(total=10)) as response:
             response.raise_for_status()
             xml = await response.text()
         udn = re.search(r"<UDN>\s*uuid:([^<\s]+)", xml)
@@ -112,7 +127,7 @@ class OpenHomeDevice(object):
                     's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>'
                     f'<u:{action} xmlns:u="{s["type"]}">{body}</u:{action}></s:Body></s:Envelope>')
         headers = {"Content-Type": 'text/xml; charset="utf-8"', "SOAPACTION": f'"{s["type"]}#{action}"'}
-        async with g.http.post(s["control"], data=envelope.encode("utf-8"), headers=headers,
+        async with session().post(s["control"], data=envelope.encode("utf-8"), headers=headers,
                                timeout=aiohttp.ClientTimeout(total=CONTROL_TIMEOUT)) as response:
             text = await response.text()
             if response.status != 200:
@@ -148,7 +163,7 @@ class OpenHomeDevice(object):
         else:
             headers.update({"CALLBACK": f"<{self.callback_url(service)}>", "NT": "upnp:event"})
         try:
-            async with g.http.request("SUBSCRIBE", self.services[service]["event"], headers=headers,
+            async with session().request("SUBSCRIBE", self.services[service]["event"], headers=headers,
                                       timeout=aiohttp.ClientTimeout(total=CONTROL_TIMEOUT)) as response:
                 if response.status == 412 and sid:
                     # The player has forgotten the subscription (it restarted,
@@ -178,7 +193,7 @@ class OpenHomeDevice(object):
 
         async def unsubscribe(service, sid):
             try:
-                async with g.http.request("UNSUBSCRIBE", self.services[service]["event"], headers={"SID": sid},
+                async with session().request("UNSUBSCRIBE", self.services[service]["event"], headers={"SID": sid},
                                           timeout=aiohttp.ClientTimeout(total=5)):
                     pass
             except Exception:
