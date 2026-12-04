@@ -207,6 +207,9 @@ class PlexLinnAdapter(object):
         # Seconds into the track at the last Time event, to tell a track that
         # ran to its end from one that was skipped.
         self._last_seconds = 0
+        # Tracks this adapter deleted that the player's IdArray may still list,
+        # since its events lag behind; the tidy-up must not delete them again.
+        self._deleted = set()
         self._lock = asyncio.Lock()
         device.listeners.append(self.on_event)
 
@@ -224,6 +227,7 @@ class PlexLinnAdapter(object):
             if "IdArray" in props:
                 s.id_array = decode_id_array(props["IdArray"])
                 present = set(s.id_array)
+                self._deleted &= present
                 for e in self.window:
                     if e.linn_id in present:
                         e.confirmed = True
@@ -330,12 +334,14 @@ class PlexLinnAdapter(object):
             # And anything in the playlist this adapter did not put there, such
             # as tracks added in the player's app or left by an earlier load.
             ours = {e.linn_id for e in self.window}
-            for linn_id in present - ours - {playing}:
+            for linn_id in present - ours - self._deleted - {playing}:
+                self._deleted.add(linn_id)
                 await self._try("tidy", self.device.action("Playlist", "DeleteId", Value=linn_id))
 
         async def delete(entry):
             await self.device.action("Playlist", "DeleteId", Value=entry.linn_id)
             self.window.remove(entry)
+            self._deleted.add(entry.linn_id)
 
         for e in list(self.window):
             if e.item_id not in wanted_ids and e.linn_id != playing:
@@ -369,6 +375,7 @@ class PlexLinnAdapter(object):
                 await self.device.action("Product", "SetSourceBySystemName", Value="Playlist")
                 await self.device.action("Playlist", "DeleteAll")
                 self.window = []
+                self._deleted = set()
                 track = await self.queue.selected_track()
                 # The first track into an empty playlist starts playing by
                 # itself, so it goes in first and the rest around it.

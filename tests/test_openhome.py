@@ -410,6 +410,27 @@ class WindowTest(unittest.TestCase):
         self.assertNotIn(stray, player.playlist)
         self.assertEqual(player.held(), [2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
 
+    def test_a_late_playlist_report_does_not_delete_tracks_twice(self):
+        """Observed live 2026-12-04: after the window moved on, the player's
+        next IdArray still listed the tracks just deleted, and the tidy-up
+        deleted each again, getting 'Id not found' every time."""
+        async def run():
+            a, player = adapter(FakeQueue(selected=5))
+            await a._load()
+            stale = list(player.playlist)
+            event(a, "Playlist", IdArray=id_array(*stale))
+            event(a, "Playlist", Id=player.playlist[4])
+            await asyncio.sleep(0.01)
+            async with a._lock:
+                pass
+            player.calls.clear()
+            event(a, "Playlist", IdArray=id_array(*stale))
+            async with a._lock:
+                await a._reconcile()
+            return player
+
+        self.assertEqual([c for c in asyncio.run(run()).calls if c[0] == "DeleteId"], [])
+
     def test_repeat_one_goes_back_when_a_track_runs_to_its_end(self):
         async def run():
             a, player = adapter(FakeQueue(selected=5))
