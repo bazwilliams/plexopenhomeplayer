@@ -65,7 +65,7 @@ async def on_new_device(location_url):
     if not settings.device_allowed(device.uuid, device.name, device.ip):
         print(f"skipping {device.name}, excluded by ONLY_DEVICES/IGNORE_DEVICES")
         return False
-    print(f"found {device.name} at {device.ip}")
+    print(f"found {device.name} at {device.ip} ({device.uuid})")
     settings.remember_device(device.uuid, device.name, device.location_url)
     devices.append(device)
     # The adapter first, so it is listening before the first events arrive.

@@ -1,85 +1,120 @@
-# Plex DLNA Player
+# Plex Openhome Player
 
-There is no built in way to cast plex music to DLNA speakers.
-This project will be the bridge.
+Play your Plex music on [OpenHome](http://www.openhome.org/) players, such as Linn
+streamers, from Plexamp or any other Plex app, using the player's own playlist.
 
-## Features
+Each player shows up in Plexamp's player list as a Plex player. Start an album or
+playlist and the player plays it itself, gaplessly, while its own app (Linn App,
+Kazoo and the like) shows the tracks and artwork and can skip around in them.
 
-- Use UPNP auto discovery to find your DLNA devices in LAN.
-- Use Plex GDM to notify Plex clients about the DLNA devices.
-- Connect your DLNA device to plex.tv and let the Plex clients which don't support GDM find your DLNA devices. eg, Plexamp.
-- Connect to your DLNA speakers with your Plex client's `Select Player` window.
+## How it works
 
-## Installation
-Just clone this repo and run `main.py` with python.
-It's tested with python 3.9.
+Plexamp doesn't send a player the music, only a reference to a play queue on your
+Plex server. Plex Openhome Player keeps a **window** of that queue in the player's
+OpenHome playlist: the three tracks before the current one, the current one, and
+the six after it. As the player moves to the next track, the Plex queue follows it
+and the window moves along: played tracks are dropped and upcoming ones added.
+Track links are created just before they go in, so their Plex tokens are always
+fresh, and there is no limit on the queue's length.
 
-~~~
-git clone https://github.com/songchenwen/plexdlnaplayer.git
-cd plexdlnaplayer
+The Plex queue stays the source of truth. Reorder, shuffle or add to it in Plexamp
+and the window follows. Changes made in the player's own app are undone at the
+next window update.
+
+Everything a player reports arrives as OpenHome events (playlist, time, track
+info and volume), so players are never polled.
+
+If the app restarts, each player carries on playing, and its queue is picked up
+again from `sessions.json` in the config folder.
+
+## Running it
+
+Docker is the easiest way. It must use **host networking**, because finding
+players (SSDP) and being found by Plex apps (Plex GDM) both rely on UDP
+broadcasts on the local network.
+
+```yaml
+services:
+  plexopenhomeplayer:
+    container_name: plexopenhomeplayer
+    image: ghcr.io/bazwilliams/plexopenhomeplayer:main
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      - HOST_IP=192.168.1.10   # this machine's address on your LAN
+    volumes:
+      - ./plexopenhomeplayer:/config
+```
+
+To build it yourself instead, clone this repository and use `build: .` in place of
+`image:`, or run it directly with Python 3.12:
+
+```
+pip install -r requirements.txt
 python3 main.py
-~~~
+```
 
-## Docker
+## Linking players to Plex
 
-It's recommended to use this project in [docker](https://github.com/users/songchenwen/packages/container/package/plexdlnaplayer).
+Plexamp only lists players registered to your plex.tv account, so each player has
+to be linked once:
 
-*Note: It can only run with `host` network mode, due to udp broadcasting by UPNP and Plex GDM discovery.*
+1. Open `http://HOST_IP:HTTP_PORT/` (port 32488 by default).
+2. Press **Get PIN** on a player's row.
+3. Enter the PIN at [plex.tv/link](https://plex.tv/link), signed in as the profile
+   that should see the player.
+4. Press **Check Linked** on the same row.
 
-~~~
-docker run -d \
-  --name=plexdlnaplayer \
-  --network host \
-  --restart unless-stopped \
-  -v <path to data>:/config
-  ghcr.io/songchenwen/plexdlnaplayer
-~~~
+**Plex Home:** each Home profile has its own list of players, so link each player
+once from every profile that should see it. Switch profile on plex.tv before
+entering the PIN. The page shows which profiles each player is linked to.
+
+plex.tv allows 25 new PINs every five minutes, so PINs are only created when you
+ask for one, and each is kept until it is used or expires.
+
+**If a linked player doesn't show up in Plexamp:** plex.tv occasionally lists a
+linked player under a profile's devices but not among the players Plexamp reads.
+Removing the player from that profile's **Settings → Authorized Devices** on
+plex.tv and linking it again has fixed it every time.
 
 ## Configuration
 
-This project is configured with [pydantic settings](https://pydantic-docs.helpmanual.io/usage/settings/).
+Settings are environment variables. Usually only `HOST_IP` is needed.
 
+| Variable | Description | Default |
+| :-- | :-- | :-- |
+| `HTTP_PORT` | Port for the web page and for Plex apps to reach the players | `32488` |
+| `HOST_IP` | This machine's LAN address. Plex apps and players use `http://HOST_IP:HTTP_PORT` to reach it | guessed from the first request |
+| `ONLY_DEVICES` | Only use these players, as a comma-separated list of uuids, names or IP addresses | all |
+| `IGNORE_DEVICES` | Never use these players, same format | none |
+| `ALIASES` | Names to show instead of the players' own, as `uuid:name,ip:name,original name:name` | none |
+| `LOCATION_URL` | A single player's description URL, to use instead of discovery | none |
+| `FORCE_HTTP` | Give players plain `http://` links to the Plex server instead of `https://….plex.direct`, for players that can't fetch https. The token is then sent unencrypted on your LAN | `false` |
+| `PLEX_LAN_ADDRESS` | The Plex server's LAN address, used with `FORCE_HTTP` when it can't be worked out from the plex.direct name (such as over IPv6) | none |
+| `CONFIG_PATH` | Where links (`data.json`) and sessions (`sessions.json`) are stored | `/config` in Docker |
 
-#### Environment Variables
+Players are found by searching for the OpenHome Playlist service, so other UPnP
+devices on the network are ignored. A player's uuid is shown in the log when it
+is found.
 
-| Env         |      Description      |         Default         |
-| :---------- | :-------------------- | :---------------------- | 
-| HTTP_PORT   | The port for the http server  | 32488 |
-| HOST_IP     | IP of this host. Plex client will use `http://HOST_IP:HTTP_PORT` to connect to your DLNA devices | Auto Guess |
-| ALIASES     | Preferred DLNA device names, looks like this `uuid:name1,ip:name2,origin_name:name3` | Empty |
-| LOCATION_URL | The location url of your DLNA device. Setting this env will disable DLNA device auto discovery | None |
-| ONLY_DEVICES | Only register these DLNA devices, as `uuid,name,ip`, matched the same way as ALIASES. Empty means all | Empty |
-| IGNORE_DEVICES | Never register these DLNA devices, same format | Empty |
-| FORCE_HTTP  | Rewrite the Plex server's `https://….plex.direct` address to the plain `http://<lan-ip>` one. Needed for renderers that cannot fetch https. Note this applies to all traffic to the Plex server, not only the media URL, so the Plex token is sent in cleartext on the local network, and it will not work if your server requires secure connections | false |
-| PLEX_LAN_ADDRESS | The Plex server's address on the local network, e.g. `10.0.0.14`. Used instead of the plex.direct hostname when FORCE_HTTP is on. Needed if your controller reaches Plex over IPv6, since an IPv6 plex.direct name cannot be rewritten on its own | None |
-| CONFIG_PATH | In where to store the persistent data. | `/config`  |
+## Players
 
-Normally, you don't need to configure any of these environment variables.
+Developed and tested with Linn streamers. Other players with the OpenHome
+Product, Playlist, Time, Info and Volume services should work.
 
-#### Data Persistence
+Two things about Linn players shaped the design:
 
-If you need data persistence with docker, you need to map `/config` to some location in your host. Data persistence will only be needed if you use the following features.
+- They can only handle a few connections at once. Another program polling the
+  same player (such as a UPnP AV controller) can stop commands getting through,
+  so run only one controller app against each player.
+- They stop serving a kept-open connection without closing it, so every request
+  uses a fresh connection.
 
-- Use Plexamp as controller instead of Plex.
-- Edit device alias in the web page, instead of using environment variables.
+## Credits
 
-#### Web Configuration
+Built on [plexdlnaplayer](https://github.com/songchenwen/plexdlnaplayer) by
+songchenwen, which provides the Plex player side: being discovered by Plex apps,
+timelines, play queues and plex.tv linking. This project replaces its DLNA
+renderer side with OpenHome.
 
-Go to `http://HOST_IP:HTTP_PORT` to manage your DLNA devices. 
-In this page you can link your DLNA devices to your plex.tv account and edit the display name of them.
-
-Because Plexamp don't support GDM discovery. You need to link your device to your account to use Plexamp as the controller. 
-
-Yeah, I know, Plexamp has the better play queue support.
-
-## Details
-
-Any discovery of a new compatible DLNA device will start a new thread looping for its status.
-
-Plex client uses the new subscribing method to get the player's status, while Plexamp uses the old inefficient polling way. In this case, using Plexamp with this project will certainly consume more resources.
-
-DLNA devices can vary in functions. These differences will affect us most on the `auto next` part, which is where one track ends and we auto start playing the next track. If you find your device is unable to auto start the next track, please try to edit the `check_auto_next` function in `plex/adapters.py`. Pull request is always welcome.
-
-## TODO
-
-- [ ] A virtual device to play music with all the available DLNA speakers in sync.
+Licensed under the GNU General Public License v3, as is plexdlnaplayer.
