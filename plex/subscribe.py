@@ -2,7 +2,7 @@ import asyncio
 from time import monotonic
 
 from plex.adapters import adapter_by_device
-from utils import subscriber_send_headers, pms_header, g
+from utils import subscriber_send_headers, pms_header, g, brief_error
 from settings import settings
 from openhome import devices, get_device_by_uuid
 from datetime import datetime, timedelta
@@ -140,7 +140,7 @@ class SubscribeManager(object):
             try:
                 res.raise_for_status()
             except Exception as e:
-                print(f"notify server error {e}, {res.content}, {params}")
+                print(f"notify server error {brief_error(e)}")
 
     async def notify(self):
         await self.notify_server()
@@ -225,11 +225,11 @@ class SubscribeManager(object):
             except Exception as e:
                 # This loop drives every timeline update. Letting anything
                 # unexpected escape stops notifications for good.
-                print(f"subscribe loop error {e.__class__.__name__} {e}")
+                print(f"subscribe loop error {brief_error(e)}")
             try:
                 await self.notify()
             except Exception as e:
-                print(f"subscribe notify error {e}")
+                print(f"subscribe notify error {brief_error(e)}")
 
 
 class Subscriber(object):
@@ -252,7 +252,7 @@ class Subscriber(object):
                                    timeout=1) as response:
                 response.raise_for_status()
         except Exception as e:
-            print(f"subscriber send error {self} {e} {await response.text() if response is not None else 'None'}")
+            print(f"subscriber send error {self} {brief_error(e)}")
             await self.manager.remove_subscriber(self.uuid)
 
     def __eq__(self, other):

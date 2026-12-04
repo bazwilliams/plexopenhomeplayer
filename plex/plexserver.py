@@ -4,7 +4,7 @@ import uvicorn
 
 from openhome import get_device_by_uuid, get_device_data, SsdpDiscover, devices, OpenHomeDevice
 from plex.subscribe import sub_man
-from utils import plex_server_response_headers, timeline_poll_headers, g, fallback_charset
+from utils import plex_server_response_headers, timeline_poll_headers, g, fallback_charset, brief_error
 from settings import settings
 import asyncio
 from plex.adapters import adapter_by_device
@@ -237,7 +237,7 @@ async def link_device(request: Request,
         except Exception as e:
             # One renderer plex.tv will not issue a PIN for should not take
             # the whole page down with it.
-            print(f"could not get a plex.tv pin: {e!r}")
+            print(f"could not get a plex.tv pin: {brief_error(e)}")
             limited = getattr(e, "status", None) == 429
             _pin_errors[uuid] = "plex.tv is limiting requests, try again in a few minutes" \
                 if limited else "plex.tv did not issue a PIN, try again"
@@ -245,7 +245,7 @@ async def link_device(request: Request,
         try:
             token = await pin_login.check_pin(pin_id, device)
         except pin_login.PinError as e:
-            print(f"could not check plex.tv pin: {e}")
+            print(f"could not check plex.tv pin: {brief_error(e)}")
             token = None
         if token:
             user = await pin_login.get_user_title(token, device)
@@ -434,7 +434,7 @@ async def set_parameters(commandID: int,
             try:
                 await adapter.set_shuffle(shuffle)
             except Exception as e:
-                print(f"{device.name} could not change shuffle: {e!r}")
+                print(f"{device.name} could not change shuffle: {brief_error(e)}")
         if repeat is not None and adapter.queue is not None:
             adapter.queue.repeat = repeat
         adapter.save_session()

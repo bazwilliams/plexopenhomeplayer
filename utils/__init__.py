@@ -257,3 +257,16 @@ def clamp_elapsed(elapsed, duration):
     return min(elapsed, duration)
 
 
+_TOKEN = re.compile(r"((?:X-Plex-)?[Tt]oken=)[^&\s'\"<>]+")
+
+
+def brief_error(e):
+    """An error, described for the log without any Plex token in it.
+
+    Errors from requests carry the request URL, and Plex puts tokens in URLs.
+    """
+    import aiohttp
+    if isinstance(e, aiohttp.ClientResponseError):
+        path = e.request_info.real_url.path if e.request_info else ""
+        return f"HTTP {e.status} {e.message} for {path}"
+    return _TOKEN.sub(r"\1…", f"{e.__class__.__name__}: {e}")

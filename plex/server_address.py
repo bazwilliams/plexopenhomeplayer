@@ -12,7 +12,7 @@ from time import monotonic
 import aiohttp
 
 from settings import settings
-from utils import g
+from utils import g, brief_error
 
 RESOURCES = "https://plex.tv/api/v2/resources?includeHttps=1&includeIPv6=1"
 
@@ -64,7 +64,7 @@ async def local_ipv4_addresses(machine_id, preferred_uuid=None):
                     continue
                 resources = await r.json()
         except Exception as e:
-            print(f"could not ask plex.tv for the server's addresses: {e!r}")
+            print(f"could not ask plex.tv for the server's addresses: {brief_error(e)}")
             continue
         for resource in resources:
             if resource.get("clientIdentifier") == machine_id:

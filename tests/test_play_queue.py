@@ -64,5 +64,24 @@ class PagingTest(unittest.TestCase):
         self.assertEqual(asyncio.run(q.track(120)).playQueueItemID, 1120)
 
 
+class BriefErrorTest(unittest.TestCase):
+    """Observed live 2026-12-04: a failed resume logged the queue URL with
+    its Plex token."""
+
+    def test_tokens_never_reach_the_log(self):
+        from utils import brief_error
+        e = RuntimeError("GET https://pms:32400/playQueues/5?own=1&X-Plex-Token=transient-secret failed")
+        self.assertNotIn("secret", brief_error(e))
+
+    def test_a_failed_request_is_described_by_status_and_path(self):
+        import aiohttp
+        from yarl import URL
+        from utils import brief_error
+        info = aiohttp.RequestInfo(URL("https://pms:32400/playQueues/5?X-Plex-Token=secret"), "GET", {},
+                                   URL("https://pms:32400/playQueues/5?X-Plex-Token=secret"))
+        e = aiohttp.ClientResponseError(info, (), status=404, message="Not Found")
+        self.assertEqual(brief_error(e), "HTTP 404 Not Found for /playQueues/5")
+
+
 if __name__ == "__main__":
     unittest.main()

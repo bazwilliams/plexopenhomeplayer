@@ -2,7 +2,7 @@ import re
 from time import monotonic
 
 from openhome import OpenHomeDevice
-from utils import pms_header, xml2dict, g
+from utils import pms_header, xml2dict, g, brief_error
 
 PINS = 'https://plex.tv/api/v2/pins'
 CHECKPINS = 'https://plex.tv/api/v2/pins/{pin_id}'
@@ -74,7 +74,7 @@ async def get_user_title(token, device: OpenHomeDevice):
             d = xml2dict(await p.text())
             return d.user['@title'] or d.user['@username'] or None
     except Exception as e:
-        print(f"could not look up the plex.tv user for {device.name}: {e!r}")
+        print(f"could not look up the plex.tv user for {device.name}: {brief_error(e)}")
         return None
 
 

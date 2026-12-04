@@ -10,7 +10,7 @@ from starlette.datastructures import QueryParams
 from openhome.device import OpenHomeError, decode_id_array
 from plex import server_address
 from plex.play_queue import PlayQueue, UNLIMITED
-from utils import g, pms_header, clamp_elapsed
+from utils import g, pms_header, clamp_elapsed, brief_error
 from settings import settings
 
 adapters = {}
@@ -315,7 +315,7 @@ class PlexLinnAdapter(object):
             # A background task: without this, a failure here shows only as
             # "Task exception was never retrieved" and controllers go on
             # showing the previous track.
-            print(f"{self.device.name} could not follow the player to its next track: {e!r}")
+            print(f"{self.device.name} could not follow the player to its next track: {brief_error(e)}")
 
     async def _follow_track(self, linn_id):
         async with self._lock:
@@ -494,7 +494,7 @@ class PlexLinnAdapter(object):
             except Exception as e:
                 # The queue has gone, its token has expired, or the player is
                 # not answering: nothing to resume.
-                print(f"{name} could not resume its last queue: {e!r}")
+                print(f"{name} could not resume its last queue: {brief_error(e)}")
                 settings.save_session(self.device.uuid, None)
                 return
             saved = {linn_id: item_id for linn_id, item_id in session.get("window", [])}
@@ -615,7 +615,7 @@ class PlexLinnAdapter(object):
         try:
             return await coro
         except (OpenHomeError, aiohttp.ClientError, asyncio.TimeoutError) as e:
-            print(f"{self.device.name} {what} failed: {e!r}")
+            print(f"{self.device.name} {what} failed: {brief_error(e)}")
             return None
 
     async def _respond_within(self, what, coro):
@@ -813,7 +813,7 @@ class PlexLinnAdapter(object):
                                  headers=pms_header(self.device))
             except Exception as e:
                 # One user's failure must not stop the others being registered.
-                print(f"plex.tv registration failed for {self.device.name}: {e!r}")
+                print(f"plex.tv registration failed for {self.device.name}: {brief_error(e)}")
 
         await asyncio.gather(*[register(link["token"]) for link in links])
 
