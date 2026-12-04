@@ -364,6 +364,98 @@ class PlexLinnAdapter(object):
                 entry = WindowEntry(new_id, track.playQueueItemID)
                 self.window.insert(position, entry)
             after = entry.linn_id
+        self.save_session()
+
+    # --- surviving a restart ------------------------------------------------------
+
+    def save_session(self):
+        """Record what this player is playing, so a restart can pick it up.
+
+        The queue itself lives on the Plex server; what would otherwise be lost
+        is which queue it is, how to reach the server, and which playlist
+        entry is which queue item.
+        """
+        if self.queue is None:
+            return
+        lib = self.plex_lib
+        settings.save_session(self.device.uuid, {
+            "container_key": self.queue.container_key,
+            "plex": {"protocol": lib.protocol, "address": lib.address, "port": lib.port,
+                     "token": lib.token, "machine_id": lib.machine_id},
+            "window": [[e.linn_id, e.item_id] for e in self.window],
+            "repeat": self.queue.repeat,
+            "shuffle": self.shuffle,
+        })
+
+    async def restore_session(self):
+        """Pick up the queue this player was playing before a restart.
+
+        Only if the player is still playing one of the tracks this adapter
+        put in its playlist. If it has moved on to something else, such as an
+        album started from its own app, the session is dropped and its
+        playlist left alone.
+        """
+        session = settings.get_session(self.device.uuid)
+        if not session:
+            return
+        name = self.device.name
+        async with self._lock:
+            if self.queue is not None:
+                # A controller got in first.
+                return
+            try:
+                lib = session["plex"]
+                self.plex_lib.protocol, self.plex_lib.address = lib["protocol"], lib["address"]
+                self.plex_lib.port, self.plex_lib.token = lib["port"], lib["token"]
+                self.plex_lib.machine_id = lib["machine_id"]
+                queue = self.plex_lib.get_queue(session["container_key"])
+                await queue.get_info()
+                ids = decode_id_array((await self.device.action("Playlist", "IdArray")).get("Array"))
+                current = int((await self.device.action("Playlist", "Id")).get("Value") or 0)
+            except Exception as e:
+                # The queue has gone, its token has expired, or the player is
+                # not answering: nothing to resume.
+                print(f"{name} could not resume its last queue: {e!r}")
+                settings.save_session(self.device.uuid, None)
+                return
+            saved = {linn_id: item_id for linn_id, item_id in session.get("window", [])}
+            if current not in saved or current not in ids:
+                print(f"{name} is playing something else now, not resuming its last queue")
+                settings.save_session(self.device.uuid, None)
+                return
+            self.window = [WindowEntry(i, saved[i]) for i in ids if i in saved]
+            for e in self.window:
+                e.confirmed = True
+            queue.repeat = session.get("repeat", 0)
+            self.shuffle = session.get("shuffle", 0)
+            self.queue = queue
+            self.state.id_array = ids
+            self.state.track_id = current
+            offset = await self._find_offset(saved[current])
+            if offset is None:
+                print(f"{name} last queue no longer has its current track, not resuming")
+                self.queue = None
+                self.window = []
+                settings.save_session(self.device.uuid, None)
+                return
+            await self.queue.set_selected_offset(offset)
+            await self._reconcile()
+            print(f"{name} resumed {session['container_key']} at position {offset}")
+        self._wake({"state", "current_uri"})
+
+    async def _find_offset(self, item_id, pages=20):
+        """The queue offset of an item, fetching more of the queue to find it."""
+        offset = await self._offset_of(item_id)
+        for after in (True, False):
+            for _ in range(pages):
+                if offset is not None:
+                    return offset
+                before = await self.queue.available_count()
+                await self.queue.more(after=after)
+                if await self.queue.available_count() == before:
+                    break
+                offset = await self._offset_of(item_id)
+        return offset
 
     async def _load(self, paused=False, offset=0):
         """Replace the player's playlist with the window around the selected track."""

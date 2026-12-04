@@ -70,6 +70,7 @@ async def on_new_device(location_url):
     # The adapter first, so it is listening before the first events arrive.
     adapter = adapter_by_device(device)
     device.start()
+    asyncio.create_task(adapter.restore_session(), name=f"resume {device.name}")
     adapter.start_plex_tv_notify()
     gdm = PlexGDM(device)
     gdm.run()
@@ -405,6 +406,7 @@ async def set_parameters(commandID: int,
             adapter.shuffle = shuffle
         if repeat is not None:
             adapter.queue.repeat = repeat
+        adapter.save_session()
         if volume is not None:
             await adapter.set_volume(int(volume))
     return await build_response("", target_uuid=target_uuid)

@@ -203,7 +203,7 @@ class ConcurrentRegistrationTest(unittest.TestCase):
             with mock.patch.object(OpenHomeDevice, "get_data", fake_get_data), \
                     mock.patch.object(ps, "devices", []) as devs, \
                     mock.patch.object(type(ps.settings), "remember_device"), \
-                    mock.patch.object(ps, "adapter_by_device"), \
+                    mock.patch.object(ps, "adapter_by_device", return_value=mock.Mock(restore_session=mock.AsyncMock())), \
                     mock.patch.object(ps, "PlexGDM"), \
                     mock.patch.object(OpenHomeDevice, "start"):
                 await asyncio.gather(ps.on_new_device("http://amp/desc.xml"),

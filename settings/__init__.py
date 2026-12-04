@@ -163,5 +163,41 @@ class Settings(BaseSettings):
         d[uuid] = info
         self.save_data(d)
 
+    # Sessions: what each player is playing, so a restart can pick it up again.
+    # Their own file, since they change on every track and data.json holds the
+    # links, which must not be at risk from that churn.
+    sessions_file_name = "sessions.json"
+
+    def _sessions_path(self):
+        return Path(self.config_path).joinpath(self.sessions_file_name)
+
+    def load_sessions(self):
+        p = self._sessions_path()
+        try:
+            with open(p) as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def get_session(self, uuid):
+        return self.load_sessions().get(uuid)
+
+    def save_session(self, uuid, session):
+        sessions = self.load_sessions()
+        if session is None:
+            if uuid not in sessions:
+                return
+            sessions.pop(uuid)
+        else:
+            sessions[uuid] = session
+        p = self._sessions_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        # Written aside and renamed into place, so a crash part way through
+        # cannot leave a truncated file behind.
+        tmp = p.with_suffix(".tmp")
+        with open(tmp, mode="w") as f:
+            json.dump(sessions, f, indent=4)
+        tmp.replace(p)
+
 
 settings = Settings()

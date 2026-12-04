@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import struct
+import tempfile
 import unittest
 from unittest import mock
 
@@ -197,6 +198,7 @@ class FakeQueue:
         self.tracks = [track(i) for i in range(n)]
         self.start_offset = 0
         self.repeat = 0
+        self.container_key = "/playQueues/1?own=1"
         self.info = DotMap(playQueueID=1, playQueueSelectedItemID=self.tracks[selected].playQueueItemID,
                            playQueueSelectedItemOffset=selected)
 
@@ -215,6 +217,15 @@ class FakeQueue:
 
     async def available_tracks(self):
         return self.tracks
+
+    async def available_count(self):
+        return len(self.tracks)
+
+    async def get_info(self):
+        return self.info
+
+    async def more(self, after=True):
+        pass
 
     async def selected_track(self):
         return self.tracks[self.info.playQueueSelectedItemOffset]
@@ -246,6 +257,7 @@ class FakePlayer:
         self.next_id = 100
         self.calls = []
         self.transport = "Playing"
+        self.current = 0
 
     async def action(self, service, action, **args):
         self.calls.append((action, args.get("Value", args.get("AfterId"))))
@@ -261,6 +273,10 @@ class FakePlayer:
             self.playlist.remove(args["Value"])
         elif action == "TransportState":
             return {"Value": self.transport}
+        elif action == "IdArray":
+            return {"Array": id_array(*self.playlist)}
+        elif action == "Id":
+            return {"Value": str(self.current)}
         return {}
 
     def held(self):
@@ -459,6 +475,84 @@ class WindowTest(unittest.TestCase):
         calls = asyncio.run(run()).calls
         self.assertIn(("Pause", None), calls)
         self.assertIn(("SeekSecondAbsolute", 30), calls)
+
+
+class SessionTest(unittest.TestCase):
+    """A restart forgot which Plex queue each player was playing, so the
+    window stopped moving and controllers saw nothing until play was pressed
+    again, although the player played on."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._old_path = pa.settings.config_path
+        pa.settings.config_path = self.tmp.name
+
+    def tearDown(self):
+        pa.settings.config_path = self._old_path
+        self.tmp.cleanup()
+
+    def _played(self):
+        """A player that had queue 1 loaded, playing track 6, before a restart."""
+        async def run():
+            a, player = adapter(FakeQueue(selected=5))
+            a.plex_lib.token = "tok"
+            await a._load()
+            event(a, "Playlist", Id=player.playlist[4])
+            await asyncio.sleep(0.01)
+            async with a._lock:
+                pass
+            player.current = player.playlist[3]  # it has moved on to track 6
+            return player
+
+        return asyncio.run(run())
+
+    def _restart(self, player, queue):
+        """A new adapter for the same player, as after a restart."""
+        async def run():
+            a = pa.PlexLinnAdapter(player)
+            a.plex_lib.get_queue = lambda key: queue
+            player.calls.clear()
+            await a.restore_session()
+            return a
+
+        return asyncio.run(run())
+
+    def test_the_session_is_saved_as_the_window_moves(self):
+        player = self._played()
+        session = pa.settings.get_session("u1")
+        self.assertEqual(session["container_key"], "/playQueues/1?own=1")
+        self.assertEqual(session["plex"]["token"], "tok")
+        self.assertEqual([i for i, _ in session["window"]], player.playlist)
+
+    def test_a_restart_picks_up_where_the_player_is(self):
+        player = self._played()
+        a = self._restart(player, FakeQueue(selected=0))
+        self.assertEqual(a.queue.info.playQueueSelectedItemOffset, 6)
+        self.assertEqual(a.plex_lib.token, "tok")
+        self.assertEqual(player.held(), [3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+        # Topped up from where it was, not loaded again.
+        self.assertNotIn(("DeleteAll", None), player.calls)
+
+    def test_a_player_now_playing_something_else_is_left_alone(self):
+        player = self._played()
+        player.current = 9999
+        player.playlist.append(9999)
+        a = self._restart(player, FakeQueue(selected=0))
+        self.assertIsNone(a.queue)
+        self.assertEqual(player.calls[-2:], [("IdArray", None), ("Id", None)])
+        self.assertIsNone(pa.settings.get_session("u1"))
+
+    def test_a_queue_that_has_gone_is_not_resumed(self):
+        player = self._played()
+        queue = FakeQueue(selected=0)
+
+        async def gone():
+            raise RuntimeError("404 Not Found")
+
+        queue.get_info = gone
+        a = self._restart(player, queue)
+        self.assertIsNone(a.queue)
+        self.assertIsNone(pa.settings.get_session("u1"))
 
 
 class ReportingTest(unittest.TestCase):
