@@ -724,6 +724,13 @@ class SessionTest(unittest.TestCase):
         # Topped up from where it was, not loaded again.
         self.assertNotIn(("DeleteAll", None), player.calls)
 
+    def test_a_resumed_queue_reports_the_servers_shuffle(self):
+        player = self._played()
+        queue = FakeQueue(selected=0)
+        queue.info.playQueueShuffled = True
+        a = self._restart(player, queue)
+        self.assertEqual(a.shuffle, 1)
+
     def test_a_player_now_playing_something_else_is_left_alone(self):
         player = self._played()
         player.current = 9999

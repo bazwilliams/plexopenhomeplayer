@@ -502,6 +502,7 @@ class PlexLinnAdapter(object):
             queue.repeat = session.get("repeat", 0)
             self.shuffle = session.get("shuffle", 0)
             self.queue = queue
+            self._shuffle_from_queue()
             self.state.id_array = ids
             self.state.track_id = current
             if stopped_on_ours:
