@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from time import monotonic
 import html
 import re
 import struct
@@ -22,6 +23,9 @@ EVENTED_SERVICES = REQUIRED_SERVICES
 SUBSCRIBE_SECONDS = 300
 # How soon to try again after a subscription failed.
 RETRY_SECONDS = 15
+# The least time between checks prompted by the player announcing itself. It
+# announces itself as it boots, and again every few minutes.
+CHECK_SECONDS = 60
 
 # Linn players can stop answering control requests for 20 seconds or more
 # while still playing and still sending events, so a request is given that long
@@ -94,6 +98,8 @@ class OpenHomeDevice(object):
         # holds now. A player that lost power comes back with an empty
         # playlist.
         self.lost_contact = False
+        self._check = asyncio.Event()
+        self._last_check = 0
 
     async def get_data(self):
         if self.services:
@@ -155,7 +161,30 @@ class OpenHomeDevice(object):
             # through the usual wait, so one more failure would mean a gap in
             # events. Try again soon instead.
             missing = [s for s in EVENTED_SERVICES if not self._sids.get(s)]
-            await asyncio.sleep(RETRY_SECONDS if missing else SUBSCRIBE_SECONDS // 2)
+            await self._wait(RETRY_SECONDS if missing else SUBSCRIBE_SECONDS // 2)
+
+    async def _wait(self, seconds):
+        """Wait until the subscriptions are next due, or a check is asked for."""
+        try:
+            await asyncio.wait_for(self._check.wait(), seconds)
+        except asyncio.TimeoutError:
+            pass
+        self._check.clear()
+
+    def check_soon(self):
+        """Renew the subscriptions now, as the player has announced itself.
+
+        A player that lost power forgets its subscriptions and its playlist.
+        Renewing at once finds that out (the player answers 412) as soon as
+        it is back, rather than at the next renewal, minutes later. Its boot
+        id cannot tell a restart from its routine announcements (Linn players
+        always send 1), so every announcement prompts a check, at most one a
+        minute.
+        """
+        if monotonic() - self._last_check < CHECK_SECONDS:
+            return
+        self._last_check = monotonic()
+        self._check.set()
 
     async def _subscribe(self, service):
         """Subscribe, or renew the existing subscription, to one service's events."""

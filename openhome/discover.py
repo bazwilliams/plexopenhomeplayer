@@ -2,6 +2,7 @@ import asyncio
 import socket
 
 from settings import settings
+from openhome.device import devices
 
 SSDP_BROADCAST_PORT = 1900
 SSDP_BROADCAST_ADDR = "239.255.255.250"
@@ -18,6 +19,53 @@ SSDP_BROADCAST_MSG = "\r\n".join(SSDP_BROADCAST_PARAMS)
 
 
 SEND_INTERVAL_SECS = 30
+
+
+def parse_ssdp(data):
+    """An SSDP message's first line and headers (lower-cased names), or None.
+
+    Anything on the network may send a payload that is not UTF-8.
+    """
+    try:
+        text = data.decode("UTF-8")
+    except UnicodeDecodeError:
+        return None
+    lines = text.split("\r\n")
+    info = [a.split(":", 1) for a in lines[1:]]
+    return lines[0], dict([(a[0].strip().lower(), a[1].strip()) for a in info if len(a) >= 2])
+
+
+class AnnouncementProtocol(object):
+    """Hears players announce themselves on the SSDP port.
+
+    A player announces itself as it boots, and one that lost power comes back
+    having forgotten its playlist and its event subscriptions. Hearing the
+    announcement lets that be found out within seconds instead of at the next
+    subscription renewal.
+    """
+
+    def __init__(self, discover):
+        self.discover = discover
+
+    def connection_made(self, transport):
+        pass
+
+    def datagram_received(self, data, addr):
+        parsed = parse_ssdp(data)
+        if parsed is None:
+            return
+        first, headers = parsed
+        if not first.startswith("NOTIFY") or headers.get("nts") != "ssdp:alive":
+            return
+        location = headers.get("location")
+        if location:
+            self.discover.on_announcement(location)
+
+    def error_received(self, exc):
+        pass
+
+    def connection_lost(self, exc):
+        pass
 
 
 def get_protocol(discover):
@@ -50,16 +98,11 @@ def get_protocol(discover):
         def datagram_received(self, data, addr):
             # The socket is joined to the multicast group, so this receives
             # NOTIFY traffic as well as answers to our M-SEARCH. ssdp:byebye
-            # carries no LOCATION, and anything on the network may send a
-            # payload that is not UTF-8, so neither can be assumed here.
-            try:
-                text = data.decode("UTF-8")
-            except UnicodeDecodeError:
+            # carries no LOCATION.
+            parsed = parse_ssdp(data)
+            if parsed is None:
                 return
-            info = [a.split(":", 1) for a in text.split("\r\n")[1:]]
-            device = dict([(a[0].strip().lower(), a[1].strip())
-                           for a in info if len(a) >= 2])
-            location = device.get('location')
+            location = parsed[1].get('location')
             if not location:
                 return
             asyncio.create_task(discover.on_new_device(location))
@@ -82,6 +125,7 @@ class SsdpDiscover(object):
         self.device_locations = []
         self.protocol = None
         self.socket = None
+        self.listen_socket = None
 
     async def on_new_device(self, location_url):
         """Hand a discovered URL to the callback unless it was turned away before.
@@ -103,6 +147,31 @@ class SsdpDiscover(object):
         self.device_locations.append(location_url)
         if await self.new_device_callback(location_url):
             self.device_locations.remove(location_url)
+
+    def on_announcement(self, location_url):
+        """A device announced itself: if it is one of our players, check on it
+        now; otherwise it may be a player not found yet."""
+        for device in devices:
+            if device.location_url == location_url:
+                device.check_soon()
+                return
+        asyncio.create_task(self.on_new_device(location_url))
+
+    def init_listen_socket(self):
+        """A socket on the SSDP port itself, where announcements go.
+
+        Shared with whatever else listens there (Plex Media Server's DLNA
+        server does), so every listener gets each multicast announcement.
+        """
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        s.bind(("", SSDP_BROADCAST_PORT))
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, socket.inet_aton(SSDP_BROADCAST_ADDR) +
+                     socket.inet_aton('0.0.0.0'))
+        s.setblocking(False)
+        self.listen_socket = s
 
     def init_socket(self):
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
@@ -129,3 +198,10 @@ class SsdpDiscover(object):
         if loop is None:
             loop = asyncio.get_running_loop()
         await loop.create_datagram_endpoint(get_protocol(self), sock=self.socket)
+        try:
+            self.init_listen_socket()
+            await loop.create_datagram_endpoint(lambda: AnnouncementProtocol(self), sock=self.listen_socket)
+        except OSError as e:
+            # Players are still found by searching, and a restarted one is
+            # still noticed at its next subscription renewal, only later.
+            print(f"cannot listen for player announcements on port {SSDP_BROADCAST_PORT}: {e}")

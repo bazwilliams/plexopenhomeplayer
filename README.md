@@ -87,7 +87,8 @@ Things to check on any NAS:
   and the players must be given the address on their own network.
 - **Firewall.** If the NAS firewall is on, allow TCP on `HTTP_PORT` (32488 by
   default), which Plex apps use for control and players use to report what they're
-  playing, and UDP 32412, which Plex apps use to find the players.
+  playing, UDP 32412, which Plex apps use to find the players, and UDP 1900, where
+  players announce themselves (so a player that lost power is noticed at once).
 - **Next to Plex Media Server.** Both use UDP port 32412 for discovery and share it
   without trouble, so no port changes are needed.
 

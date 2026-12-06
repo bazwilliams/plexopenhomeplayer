@@ -290,15 +290,15 @@ class SubscriptionTest(unittest.TestCase):
             else:
                 d._sids.pop(service, None)
 
-        async def sleep(seconds):
+        async def wait(seconds):
             sleeps.append(seconds)
             if len(sleeps) == 2:
                 raise asyncio.CancelledError
 
         d._subscribe = subscribe
-        with mock.patch.object(od.asyncio, "sleep", sleep):
-            with self.assertRaises(asyncio.CancelledError):
-                asyncio.run(d._subscribe_loop())
+        d._wait = wait
+        with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(d._subscribe_loop())
         self.assertEqual(sleeps, [od.RETRY_SECONDS, od.SUBSCRIBE_SECONDS // 2])
 
     def test_a_forgotten_subscription_is_replaced(self):
@@ -1089,6 +1089,48 @@ class PowerCutTest(unittest.TestCase):
         self.assertEqual(player.calls, [])
         self.assertFalse(player.lost_contact)
         self.assertIsNone(a._resume_from)
+
+
+class AnnouncementTest(unittest.TestCase):
+    """A Linn that lost power announced itself as it booted, but was only
+    noticed at the next subscription renewal, minutes later, while Plexamp
+    went on showing it playing."""
+
+    def _announce(self, location, nts="ssdp:alive"):
+        return (f"NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nNT: upnp:rootdevice\r\n"
+                f"NTS: {nts}\r\nLOCATION: {location}\r\nBOOTID.UPNP.ORG: 1\r\n\r\n").encode()
+
+    def test_a_player_announcing_itself_is_checked_at_once(self):
+        import openhome.discover as odisc
+        player = mock.Mock(location_url="http://10.0.0.5/d.xml")
+        discover = odisc.SsdpDiscover(mock.AsyncMock())
+        with mock.patch.object(odisc, "devices", [player]):
+            odisc.AnnouncementProtocol(discover).datagram_received(self._announce("http://10.0.0.5/d.xml"), None)
+            odisc.AnnouncementProtocol(discover).datagram_received(
+                self._announce("http://10.0.0.5/d.xml", "ssdp:byebye"), None)
+        player.check_soon.assert_called_once_with()
+
+    def test_checks_are_at_most_one_a_minute(self):
+        async def run():
+            d = od.OpenHomeDevice("http://10.0.0.5/d.xml")
+            d.check_soon()
+            first = d._check.is_set()
+            d._check.clear()
+            d.check_soon()
+            return first, d._check.is_set()
+        self.assertEqual(asyncio.run(run()), (True, False))
+
+    def test_a_check_cuts_the_wait_short(self):
+        async def run():
+            d = od.OpenHomeDevice("http://10.0.0.5/d.xml")
+            loop = asyncio.get_running_loop()
+            start = loop.time()
+            asyncio.get_running_loop().call_later(0.05, d.check_soon)
+            await d._wait(5)
+            return loop.time() - start, d._check.is_set()
+        elapsed, still_set = asyncio.run(run())
+        self.assertLess(elapsed, 1)
+        self.assertFalse(still_set)
 
 
 if __name__ == "__main__":
