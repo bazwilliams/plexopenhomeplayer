@@ -116,6 +116,9 @@ RESPOND_WITHIN = 8
 # sent when its playlist was cleared can arrive after the load has finished;
 # a controller shown that sends stop. Only a cap: the new track ends it.
 LOAD_GRACE_SECONDS = 15
+# How long to watch a player after putting its queue back, in case it starts
+# playing by itself.
+RESTORE_SETTLE_SECONDS = 3
 
 # How long a load waits for the player to start the track before seeking into
 # it. A seek sent while the player is still buffering the track is accepted and
@@ -254,6 +257,11 @@ class PlexLinnAdapter(object):
         # controllers are not answered from an adapter that knows nothing yet.
         self._ready = asyncio.Event()
         self._ignoring_stops = False
+        # Seconds into the current track when the player lost its playlist
+        # (it lost power or restarted) while playing. The queue is put back in
+        # its playlist and reported paused there until played or stopped.
+        self._resume_from = None
+        self._restoring = False
         device.listeners.append(self.on_event)
 
     # --- events from the player -------------------------------------------------
@@ -262,6 +270,7 @@ class PlexLinnAdapter(object):
         changed = set()
         s = self.state
         if service == "Playlist":
+            before = s.state
             if "TransportState" in props:
                 new = TRANSPORT_STATES.get(props["TransportState"], s.state)
                 if new != s.state:
@@ -269,9 +278,18 @@ class PlexLinnAdapter(object):
                     changed.add("state")
                     if new != "STOPPED":
                         self._ignoring_stops = False
+                    if new == "PLAYING" and not self._restoring:
+                        # Played from the player's own app.
+                        self._resume_from = None
             if "IdArray" in props:
                 s.id_array = decode_id_array(props["IdArray"])
                 present = set(s.id_array)
+                if getattr(self.device, "lost_contact", False):
+                    self.device.lost_contact = False
+                    if self._playlist_lost(present, before):
+                        self._resume_from = self._last_seconds
+                        changed.add("state")
+                        asyncio.create_task(self._restore_playlist())
                 self._deleted &= present
                 for e in self.window:
                     if e.linn_id in present:
@@ -305,6 +323,58 @@ class PlexLinnAdapter(object):
             self._settle_loading()
         if changed:
             self._wake(changed)
+
+    def _playlist_lost(self, present, before):
+        """Whether the player came back from losing contact (a power cut or a
+        restart) without the playlist it was playing from."""
+        return (self.queue is not None and not self._loading and bool(self.window)
+                and before in ("PLAYING", "PAUSED_PLAYBACK", "TRANSITIONING")
+                and not any(e.linn_id in present for e in self.window))
+
+    async def _restore_playlist(self):
+        """Put the queue back in a player that lost its playlist, without
+        playing it.
+
+        The current track goes first, so playing from the player's own app
+        starts there; the tracks before it come back as the window moves on.
+        Plexamp is told the queue is paused, so it keeps showing it and play
+        carries on from where the music stopped.
+        """
+        name = self.device.name
+        self._restoring = True
+        try:
+            async with self._lock:
+                if self.queue is None or self._resume_from is None:
+                    return
+                current = await self.queue.selected_offset()
+                total = await self.queue.total_count()
+                offsets = window_offsets(current, total, wrap=self.queue.repeat == 2)
+                offsets = offsets[offsets.index(current):] if current in offsets else [current]
+                self.window = []
+                self._deleted = set()
+                after = 0
+                for o in offsets:
+                    track = await self.queue.track(o)
+                    after = await self._insert(after, track)
+                    self.window.append(WindowEntry(after, track.playQueueItemID))
+                self.save_session()
+                print(f"{name} lost its playlist (power cut or restart), put the queue back, "
+                      f"paused at position {current}, {self._resume_from}s in")
+            # A player can start an empty playlist's first track by itself as
+            # it goes in. Music starting on its own after a power cut is not
+            # wanted, so stop it if it does.
+            deadline = monotonic() + RESTORE_SETTLE_SECONDS
+            while monotonic() < deadline:
+                if self.state.state in ("PLAYING", "TRANSITIONING"):
+                    await self._try("stop", self.device.action("Playlist", "Stop"))
+                    break
+                await self.wait_for_event(deadline - monotonic(), interesting_fields=["state"])
+        except Exception as e:
+            print(f"{name} could not put its queue back after losing its playlist: {brief_error(e)}")
+            self._resume_from = None
+            self._wake({"state"})
+        finally:
+            self._restoring = False
 
     async def _on_track_changed(self, linn_id):
         """The player moved to another track: follow it in the Plex queue, then
@@ -551,6 +621,7 @@ class PlexLinnAdapter(object):
         async with self._lock:
             self._loading = "paused" if paused else "playing"
             self._loading_until = 0
+            self._resume_from = None
             self._wake({"state"})
             loaded = False
             try:
@@ -699,7 +770,20 @@ class PlexLinnAdapter(object):
         self.shuffle = shuffle
         self.save_session()
 
+    def _resuming(self):
+        """Whether the player is stopped with a restored queue to carry on."""
+        return self._resume_from is not None and self.state.state in ("STOPPED", None)
+
     async def play(self):
+        if self._resuming():
+            # Reload rather than play what was put back: the player comes back
+            # from a power cut in standby, and the load wakes it, selects the
+            # playlist and seeks to where the music stopped.
+            offset = self._resume_from * 1000
+            self._loading = "playing"
+            self._resume_from = None
+            await self._respond_within("play", self._load(offset=offset))
+            return
         current = self._entry(item_id=self._current_item_id())
         if self.state.track_id == 0 and current is not None:
             await self._respond_within("play", self.device.action("Playlist", "SeekId", Value=current.linn_id))
@@ -707,6 +791,8 @@ class PlexLinnAdapter(object):
             await self._respond_within("play", self.device.action("Playlist", "Play"))
 
     async def pause(self):
+        if self._resuming():
+            return
         await self._respond_within("pause", self.device.action("Playlist", "Pause"))
 
     async def stop(self, source=None):
@@ -718,6 +804,10 @@ class PlexLinnAdapter(object):
         """
         redundant = self.state.state == "STOPPED" and not self._loading
         self._loading = None
+        if self._resume_from is not None:
+            # Stopping a restored queue: it was only reported paused.
+            self._resume_from = None
+            self._wake({"state"})
         if redundant:
             if not self._ignoring_stops:
                 print(f"{self.device.name} already stopped, ignoring repeated stop from {source}")
@@ -745,6 +835,10 @@ class PlexLinnAdapter(object):
             await self._respond_within("skip", self._load())
 
     async def seek(self, offset):
+        if self._resuming():
+            self._resume_from = max(0, int(offset)) // 1000
+            self._wake({"state"})
+            return
         await self._respond_within("seek", self.device.action("Playlist", "SeekSecondAbsolute",
                                                               Value=max(0, int(offset)) // 1000))
 
@@ -825,6 +919,8 @@ class PlexLinnAdapter(object):
             self._settle_loading()
         if self._loading:
             return self._loading
+        if self._resuming():
+            return "paused"
         return PLEX_STATES.get(self.state.state)
 
     async def get_pms_state(self):
@@ -844,7 +940,8 @@ class PlexLinnAdapter(object):
         track_info = await self.queue.get_track_info()
         state = {
             'state': self.plex_state,
-            'time': clamp_elapsed(self.state.elapsed, track_info.get('duration')),
+            'time': clamp_elapsed(self._resume_from * 1000 if self._resuming() else self.state.elapsed,
+                                  track_info.get('duration')),
             'volume': self.state.volume,
             'mute': self.state.muted,
             'shuffle': shuffle,

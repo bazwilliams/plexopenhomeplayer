@@ -309,6 +309,8 @@ class SubscriptionTest(unittest.TestCase):
                 mock.patch.object(od, "session", lambda: mock.Mock(request=lambda *a, **k: answers.pop(0))):
             asyncio.run(d._subscribe("Time"))
         self.assertEqual(d._sids["Time"], "uuid:new")
+        # The player may have restarted and lost its playlist.
+        self.assertTrue(d.lost_contact)
 
 
 class WindowOffsetsTest(unittest.TestCase):
@@ -961,6 +963,132 @@ class ReportingTest(unittest.TestCase):
                 return asyncio.get_running_loop().time() - start
 
         self.assertLess(asyncio.run(run()), 0.5)
+
+
+class PowerCutTest(unittest.TestCase):
+    """A player that loses power comes back stopped, in standby, with an empty
+    playlist. The queue goes back in, paused, so Plexamp keeps showing it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._old_path = pa.settings.config_path
+        pa.settings.config_path = self.tmp.name
+
+    def tearDown(self):
+        pa.settings.config_path = self._old_path
+        self.tmp.cleanup()
+
+    def _playing(self, a, player, seconds=42):
+        current = a._entry(item_id=1005).linn_id
+        player.current = current
+        event(a, "Playlist", TransportState="Playing", Id=current, IdArray=id_array(*player.playlist))
+        event(a, "Time", Seconds=seconds, Duration=200)
+
+    def _power_cut(self, a, player, lost_contact=True):
+        player.playlist, player.current, player.transport = [], 0, "Stopped"
+        player.lost_contact = lost_contact
+        player.calls.clear()
+        event(a, "Playlist", TransportState="Stopped", Id=0, IdArray=id_array())
+        event(a, "Time", Seconds=0, Duration=0)
+
+    def _run(self, after=None, lost_contact=True, playing=True):
+        async def run():
+            with mock.patch.object(pa, "RESTORE_SETTLE_SECONDS", 0.05), \
+                    mock.patch.object(pa, "SEEK_WAIT_SECONDS", 0.05):
+                a, player = adapter(FakeQueue(selected=5))
+                await a._load()
+                await asyncio.sleep(0.01)
+                self._playing(a, player)
+                await asyncio.sleep(0.01)
+                if not playing:
+                    event(a, "Playlist", TransportState="Stopped", Id=0)
+                    await asyncio.sleep(0.01)
+                self._power_cut(a, player, lost_contact)
+                await asyncio.sleep(0.1)
+                if after:
+                    await after(a, player)
+                return a, player, await a.get_state()
+        return asyncio.run(run())
+
+    def test_the_queue_goes_back_paused_from_the_current_track(self):
+        a, player, state = self._run()
+        self.assertEqual(player.held(), [5, 6, 7, 8, 9, 10, 11])
+        self.assertEqual((state["state"], state["time"]), ("paused", 42000))
+        # Nothing played or woke the player.
+        self.assertFalse([c for c in player.calls if c[0] not in ("Insert",)])
+
+    def test_play_carries_on_where_the_music_stopped(self):
+        async def play(a, player):
+            player.calls.clear()
+            await a.play()
+            await asyncio.sleep(0.1)
+
+        a, player, state = self._run(play)
+        actions = [c[0] for c in player.calls]
+        self.assertEqual(actions[:3], ["SetStandby", "SetSourceBySystemName", "DeleteAll"])
+        self.assertIn(("SeekId", a._entry(item_id=1005).linn_id), player.calls)
+        self.assertIn(("SeekSecondAbsolute", 42), player.calls)
+        self.assertIsNone(a._resume_from)
+
+    def test_stop_forgets_the_restored_queue(self):
+        async def stop(a, player):
+            player.calls.clear()
+            await a.stop("plexamp")
+
+        a, player, state = self._run(stop)
+        self.assertEqual(state["state"], "stopped")
+        self.assertEqual(player.calls, [])
+
+    def test_a_seek_moves_where_play_will_start(self):
+        async def seek(a, player):
+            await a.seek(90500)
+
+        a, player, state = self._run(seek)
+        self.assertEqual((state["state"], state["time"]), ("paused", 90000))
+
+    def test_a_player_that_starts_by_itself_is_stopped(self):
+        async def run():
+            with mock.patch.object(pa, "RESTORE_SETTLE_SECONDS", 0.5):
+                a, player = adapter(FakeQueue(selected=5))
+                await a._load()
+                await asyncio.sleep(0.01)
+                self._playing(a, player)
+                await asyncio.sleep(0.01)
+                self._power_cut(a, player)
+                await asyncio.sleep(0.05)
+                event(a, "Playlist", TransportState="Playing", Id=player.playlist[0])
+                await asyncio.sleep(0.05)
+                return a, player
+        a, player = asyncio.run(run())
+        self.assertIn(("Stop", None), player.calls)
+        self.assertEqual(a._resume_from, 42)
+
+    def test_a_playlist_cleared_in_the_players_app_is_left_alone(self):
+        a, player, state = self._run(lost_contact=False)
+        self.assertEqual(player.playlist, [])
+        self.assertEqual(state["state"], "stopped")
+
+    def test_a_player_that_was_stopped_is_left_alone(self):
+        a, player, state = self._run(playing=False)
+        self.assertEqual(player.playlist, [])
+        self.assertEqual(state["state"], "stopped")
+
+    def test_contact_lost_but_playlist_kept_changes_nothing(self):
+        async def run():
+            a, player = adapter(FakeQueue(selected=5))
+            await a._load()
+            await asyncio.sleep(0.01)
+            self._playing(a, player)
+            await asyncio.sleep(0.01)
+            player.lost_contact = True
+            player.calls.clear()
+            event(a, "Playlist", TransportState="Playing", IdArray=id_array(*player.playlist))
+            await asyncio.sleep(0.05)
+            return a, player
+        a, player = asyncio.run(run())
+        self.assertEqual(player.calls, [])
+        self.assertFalse(player.lost_contact)
+        self.assertIsNone(a._resume_from)
 
 
 if __name__ == "__main__":

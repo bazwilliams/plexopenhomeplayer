@@ -89,6 +89,11 @@ class OpenHomeDevice(object):
         self.listeners = []
         self._sids = {}
         self._subscribe_task = None
+        # Set when a subscription was lost (the player restarted, lost power,
+        # or stopped answering), until a listener has seen what the player
+        # holds now. A player that lost power comes back with an empty
+        # playlist.
+        self.lost_contact = False
 
     async def get_data(self):
         if self.services:
@@ -169,6 +174,7 @@ class OpenHomeDevice(object):
                     # The player has forgotten the subscription (it restarted,
                     # or a renewal came too late): start a new one.
                     self._sids.pop(service, None)
+                    self.lost_contact = True
                     return await self._subscribe(service)
                 response.raise_for_status()
                 self._sids[service] = response.headers.get("SID")
@@ -176,6 +182,7 @@ class OpenHomeDevice(object):
             # Start again from scratch next time round rather than renew a
             # subscription that may no longer exist.
             self._sids.pop(service, None)
+            self.lost_contact = True
             print(f"{self.name} {service} subscribe failed, retrying: {e!r}")
 
     def on_event(self, service, body: str):
