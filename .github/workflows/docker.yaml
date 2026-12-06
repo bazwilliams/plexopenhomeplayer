@@ -1,11 +1,14 @@
 name: Publish Docker Image
 
+# Every push to main publishes :main. Publishing a GitHub release (tagged
+# like v1.2.3) publishes :1.2.3, :1.2, :1 and :latest.
 on:
   push:
     branches:
       - 'main'
-    tags:
-      - 'v*'
+  release:
+    types:
+      - published
 
 jobs:
   build-and-push:

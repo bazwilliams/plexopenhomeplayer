@@ -51,9 +51,9 @@ services:
       - ./plexopenhomeplayer:/config
 ```
 
-The image is built for `amd64` and `arm64`. `:main` follows the latest code; to
-stay on a release, use its version tag instead, such as
-`ghcr.io/bazwilliams/plexopenhomeplayer:v1.0.0`.
+The image is built for `amd64` and `arm64`. `:main` follows the latest code and
+`:latest` the latest release; to stay on one release, use its version instead,
+such as `ghcr.io/bazwilliams/plexopenhomeplayer:1.0.0` (or `:1` for any 1.x).
 
 To build it yourself instead, clone this repository and use `build: .` in place of
 `image:`, or run it directly with Python 3.12:
