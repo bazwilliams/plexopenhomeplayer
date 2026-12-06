@@ -51,6 +51,10 @@ services:
       - ./plexopenhomeplayer:/config
 ```
 
+The image is built for `amd64` and `arm64`. `:main` follows the latest code; to
+stay on a release, use its version tag instead, such as
+`ghcr.io/bazwilliams/plexopenhomeplayer:v1.0.0`.
+
 To build it yourself instead, clone this repository and use `build: .` in place of
 `image:`, or run it directly with Python 3.12:
 
@@ -58,6 +62,34 @@ To build it yourself instead, clone this repository and use `build: .` in place 
 pip install -r requirements.txt
 python3 main.py
 ```
+
+### On a NAS (Synology, QNAP, Unraid)
+
+It runs happily on a NAS, including alongside Plex Media Server on the same box.
+
+On **Synology** (DSM 7.2 or later, on a model that runs Container Manager):
+
+1. Create a folder for its settings, such as `/volume1/docker/plexopenhomeplayer`.
+2. In **Container Manager → Project → Create**, choose that folder, select
+   **Create docker-compose.yml** and paste the compose example above, with
+   `HOST_IP` set to the NAS's LAN address and the volume as
+   `- /volume1/docker/plexopenhomeplayer:/config`.
+3. Build the project, then open `http://HOST_IP:32488/` to link the players.
+
+On **QNAP** (Container Station) and **Unraid**, use the same compose settings,
+again with host networking.
+
+Things to check on any NAS:
+
+- **Host networking is required.** Bridge networking hides the UDP broadcasts used
+  to find players and to be found by Plex apps.
+- **Set `HOST_IP`.** A NAS often has several network ports, bonded links or a VPN,
+  and the players must be given the address on their own network.
+- **Firewall.** If the NAS firewall is on, allow TCP on `HTTP_PORT` (32488 by
+  default), which Plex apps use for control and players use to report what they're
+  playing, and UDP 32412, which Plex apps use to find the players.
+- **Next to Plex Media Server.** Both use UDP port 32412 for discovery and share it
+  without trouble, so no port changes are needed.
 
 ## Linking players to Plex
 
