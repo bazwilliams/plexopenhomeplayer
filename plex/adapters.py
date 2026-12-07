@@ -439,7 +439,7 @@ class PlexLinnAdapter(object):
         if self.queue is None or self._resume_from is not None:
             return
         self._resume_from = seconds
-        print(f"{self.device.name} switched to another source, keeping its queue paused {seconds}s in")
+        print(f"{self.device.name} left its playlist (standby or another source), keeping its queue paused {seconds}s in")
 
     def _recent_unexpected_stop(self):
         if self._unexpected_stop and monotonic() - self._unexpected_stop[0] < SOURCE_SWITCH_SECONDS:
