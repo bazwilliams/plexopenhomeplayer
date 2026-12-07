@@ -55,10 +55,16 @@ class AnnouncementProtocol(object):
         if parsed is None:
             return
         first, headers = parsed
-        if not first.startswith("NOTIFY") or headers.get("nts") != "ssdp:alive":
+        if not first.startswith("NOTIFY"):
+            return
+        if headers.get("nts") == "ssdp:byebye":
+            # Carries no location, only the device's uuid.
+            usn = headers.get("usn", "")
+            if usn.startswith("uuid:"):
+                self.discover.on_goodbye(usn[5:].split("::")[0])
             return
         location = headers.get("location")
-        if location:
+        if headers.get("nts") == "ssdp:alive" and location:
             self.discover.on_announcement(location)
 
     def error_received(self, exc):
@@ -156,6 +162,11 @@ class SsdpDiscover(object):
                 device.check_soon()
                 return
         asyncio.create_task(self.on_new_device(location_url))
+
+    def on_goodbye(self, uuid):
+        for device in devices:
+            if device.uuid == uuid:
+                device.said_goodbye()
 
     def init_listen_socket(self):
         """A socket on the SSDP port itself, where announcements go.

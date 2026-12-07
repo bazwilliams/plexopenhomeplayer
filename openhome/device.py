@@ -26,6 +26,10 @@ RETRY_SECONDS = 15
 # The least time between checks prompted by the player announcing itself. It
 # announces itself as it boots, and again every few minutes.
 CHECK_SECONDS = 60
+# The longest wait between attempts to reach a player that is not answering,
+# such as one switched off. Its announcement when it comes back is what gets
+# it picked up again promptly; this only covers a missed announcement.
+MAX_RETRY_SECONDS = 300
 
 # Linn players can stop answering control requests for 20 seconds or more
 # while still playing and still sending events, so a request is given that long
@@ -100,6 +104,11 @@ class OpenHomeDevice(object):
         self.lost_contact = False
         self._check = asyncio.Event()
         self._last_check = 0
+        # Consecutive rounds in which no subscription could be made, and the
+        # last error, so an absent player is logged once, not every attempt.
+        self._failed_rounds = 0
+        self._last_error = None
+        self._said_goodbye = False
 
     async def get_data(self):
         if self.services:
@@ -161,7 +170,32 @@ class OpenHomeDevice(object):
             # through the usual wait, so one more failure would mean a gap in
             # events. Try again soon instead.
             missing = [s for s in EVENTED_SERVICES if not self._sids.get(s)]
-            await self._wait(RETRY_SECONDS if missing else SUBSCRIBE_SECONDS // 2)
+            await self._wait(self._next_wait(missing))
+
+    def _next_wait(self, missing):
+        """How long until the next round, logging a player going and coming back."""
+        if not missing:
+            if self._failed_rounds:
+                print(f"{self.name} is answering again")
+            self._failed_rounds = 0
+            self._said_goodbye = False
+            return SUBSCRIBE_SECONDS // 2
+        if len(missing) < len(EVENTED_SERVICES):
+            # Some subscriptions made: a busy player, not an absent one.
+            return RETRY_SECONDS
+        self._failed_rounds += 1
+        if self._failed_rounds == 1:
+            print(f"{self.name} is not answering ({self._last_error!r}), will keep trying")
+        if self._said_goodbye:
+            return MAX_RETRY_SECONDS
+        return min(RETRY_SECONDS * 2 ** (self._failed_rounds - 1), MAX_RETRY_SECONDS)
+
+    def said_goodbye(self):
+        """The player announced it is going away (ssdp:byebye): stop trying to
+        reach it until it announces itself again."""
+        if not self._said_goodbye:
+            print(f"{self.name} said goodbye")
+        self._said_goodbye = True
 
     async def _wait(self, seconds):
         """Wait until the subscriptions are next due, or a check is asked for."""
@@ -181,9 +215,10 @@ class OpenHomeDevice(object):
         always send 1), so every announcement prompts a check, at most one a
         minute.
         """
-        if monotonic() - self._last_check < CHECK_SECONDS:
+        if monotonic() - self._last_check < CHECK_SECONDS and not self._failed_rounds:
             return
         self._last_check = monotonic()
+        self._said_goodbye = False
         self._check.set()
 
     async def _subscribe(self, service):
@@ -212,7 +247,9 @@ class OpenHomeDevice(object):
             # subscription that may no longer exist.
             self._sids.pop(service, None)
             self.lost_contact = True
-            print(f"{self.name} {service} subscribe failed, retrying: {e!r}")
+            self._last_error = e
+            if not self._failed_rounds:
+                print(f"{self.name} {service} subscribe failed, retrying: {e!r}")
 
     def on_event(self, service, body: str):
         props = parse_properties(body)
