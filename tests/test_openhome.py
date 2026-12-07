@@ -1185,7 +1185,7 @@ class SourceSwitchTest(unittest.TestCase):
             with mock.patch.object(pa, "SOURCE_SWITCH_SECONDS", 0.2), \
                     mock.patch.object(pa, "SEEK_WAIT_SECONDS", 0.05):
                 a, player = adapter(FakeQueue(selected=5))
-                event(a, "Product", SourceXml=SOURCE_XML, SourceIndex=0)
+                event(a, "Product", SourceXml=SOURCE_XML, SourceIndex=0, Standby="false")
                 await a._load()
                 await asyncio.sleep(0.01)
                 current = a._entry(item_id=1005).linn_id
@@ -1237,6 +1237,28 @@ class SourceSwitchTest(unittest.TestCase):
             await asyncio.sleep(0.1)
         a, player, state = self._run(self._input, self._stopped, after=play)
         self.assertIn(("SetSourceBySystemName", "Playlist"), player.calls)
+        self.assertIn(("SeekSecondAbsolute", 42), player.calls)
+
+    def _standby(self, a):
+        event(a, "Product", Standby="true")
+
+    def test_standby_keeps_the_queue_paused(self):
+        """Seen live: standby stopped the playlist, Plexamp was told stopped
+        and dropped the queue."""
+        a, player, state = self._run(self._standby, self._stopped)
+        self.assertEqual((state["state"], state["time"]), ("paused", 42000))
+
+    def test_standby_reported_after_the_stop_keeps_the_queue_paused(self):
+        a, player, state = self._run(self._stopped, self._standby, wait=0.3)
+        self.assertEqual((state["state"], state["time"]), ("paused", 42000))
+
+    def test_play_after_standby_wakes_the_player_and_carries_on(self):
+        async def play(a, player):
+            player.calls.clear()
+            await a.play()
+            await asyncio.sleep(0.1)
+        a, player, state = self._run(self._standby, self._stopped, after=play)
+        self.assertEqual(player.calls[0], ("SetStandby", "false"))
         self.assertIn(("SeekSecondAbsolute", 42), player.calls)
 
     def test_switching_while_stopped_changes_nothing(self):

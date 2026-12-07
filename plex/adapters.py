@@ -224,6 +224,7 @@ class LinnState(object):
         self.track_id = 0
         self.id_array = None
         self.source_index = None
+        self.standby = None
 
 
 class WindowEntry(object):
@@ -343,6 +344,13 @@ class PlexLinnAdapter(object):
                 s.source_index = int(props["SourceIndex"] or 0)
                 if was_on is not False and self._on_playlist() is False and self._left_playlist():
                     changed.add("state")
+            if "Standby" in props:
+                was_standby = s.standby
+                s.standby = props["Standby"] in ("true", "1")
+                # Standby stops the playlist, which is no reason to drop the
+                # queue: keep it paused, as for another source.
+                if s.standby and was_standby is False and self._left_playlist():
+                    changed.add("state")
         elif service == "Time" and self._on_playlist() is False:
             # Another source's time, such as an input's.
             pass
@@ -393,8 +401,8 @@ class PlexLinnAdapter(object):
         """The playlist stopped without being told to: at the end of the queue,
         from the player's app, or because another source was selected."""
         on_playlist = self._on_playlist()
-        if on_playlist is False:
-            # The switch was reported first.
+        if on_playlist is False or self.state.standby:
+            # The switch (or standby) was reported first.
             self._switched_away(self._playlist_seconds)
             return
         if on_playlist is None:
