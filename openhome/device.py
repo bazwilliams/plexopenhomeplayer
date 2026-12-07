@@ -196,6 +196,14 @@ class OpenHomeDevice(object):
         if not self._said_goodbye:
             print(f"{self.name} said goodbye")
         self._said_goodbye = True
+        # Its subscriptions go with it, and when it is back it may have lost
+        # its playlist.
+        self.lost_contact = True
+        for listener in list(self.listeners):
+            try:
+                listener("Goodbye", {})
+            except Exception as e:
+                print(f"{self.name} goodbye handler error {e!r}")
 
     async def _wait(self, seconds):
         """Wait until the subscriptions are next due, or a check is asked for."""

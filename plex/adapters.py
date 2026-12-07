@@ -318,7 +318,8 @@ class PlexLinnAdapter(object):
                 if getattr(self.device, "lost_contact", False):
                     self.device.lost_contact = False
                     if self._playlist_lost(present, before):
-                        self._resume_from = self._last_seconds
+                        if self._resume_from is None:
+                            self._resume_from = self._last_seconds
                         changed.add("state")
                         asyncio.create_task(self._restore_playlist())
                 self._deleted &= present
@@ -331,6 +332,9 @@ class PlexLinnAdapter(object):
                     s.track_id = new_id
                     changed.add("current_uri")
                     asyncio.create_task(self._on_track_changed(new_id))
+        elif service == "Goodbye":
+            if self._gone_away():
+                changed.add("state")
         elif service == "Product":
             if "SourceXml" in props:
                 self._playlist_source = playlist_source_index(props["SourceXml"])
@@ -366,6 +370,18 @@ class PlexLinnAdapter(object):
             self._settle_loading()
         if changed:
             self._wake(changed)
+
+    def _gone_away(self):
+        """The player said goodbye, as a Linn does when it loses power. If it
+        was playing the queue, report it paused there at once, rather than
+        playing until it is back; when it is back it gets its queue again."""
+        if self.queue is None or self._loading or self.state.state not in ACTIVE_STATES:
+            return False
+        self._resume_from = self._playlist_seconds
+        self.state.state = "STOPPED"
+        print(f"{self.device.name} went away while playing, keeping its queue paused "
+              f"{self._resume_from}s in")
+        return True
 
     def _on_playlist(self):
         """Whether the player is on its playlist source; None if not known."""
@@ -426,7 +442,7 @@ class PlexLinnAdapter(object):
         """Whether the player came back from losing contact (a power cut or a
         restart) without the playlist it was playing from."""
         return (self.queue is not None and not self._loading and bool(self.window)
-                and before in ("PLAYING", "PAUSED_PLAYBACK", "TRANSITIONING")
+                and (before in ACTIVE_STATES or self._resume_from is not None)
                 and not any(e.linn_id in present for e in self.window))
 
     async def _restore_playlist(self):

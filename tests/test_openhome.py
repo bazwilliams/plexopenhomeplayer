@@ -1063,6 +1063,34 @@ class PowerCutTest(unittest.TestCase):
         self.assertIn(("Stop", None), player.calls)
         self.assertEqual(a._resume_from, 42)
 
+    def test_a_goodbye_reports_the_queue_paused_at_once(self):
+        async def run():
+            a, player = adapter(FakeQueue(selected=5))
+            await a._load()
+            await asyncio.sleep(0.01)
+            self._playing(a, player)
+            await asyncio.sleep(0.01)
+            a.on_event("Goodbye", {})
+            return a, player, await a.get_state()
+        a, player, state = asyncio.run(run())
+        self.assertEqual((state["state"], state["time"]), ("paused", 42000))
+
+    def test_after_a_goodbye_the_queue_goes_back_when_it_returns(self):
+        async def run():
+            with mock.patch.object(pa, "RESTORE_SETTLE_SECONDS", 0.05):
+                a, player = adapter(FakeQueue(selected=5))
+                await a._load()
+                await asyncio.sleep(0.01)
+                self._playing(a, player)
+                await asyncio.sleep(0.01)
+                a.on_event("Goodbye", {})
+                self._power_cut(a, player)
+                await asyncio.sleep(0.1)
+                return a, player, await a.get_state()
+        a, player, state = asyncio.run(run())
+        self.assertEqual(player.held(), [5, 6, 7, 8, 9, 10, 11])
+        self.assertEqual((state["state"], state["time"]), ("paused", 42000))
+
     def test_a_playlist_cleared_in_the_players_app_is_left_alone(self):
         a, player, state = self._run(lost_contact=False)
         self.assertEqual(player.playlist, [])
