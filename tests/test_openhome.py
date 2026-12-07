@@ -1133,5 +1133,152 @@ class AnnouncementTest(unittest.TestCase):
         self.assertFalse(still_set)
 
 
+SOURCE_XML = ("<SourceList><Source><Name>Playlist</Name><Type>Playlist</Type><Visible>true</Visible></Source>"
+              "<Source><Name>Radio</Name><Type>Radio</Type><Visible>true</Visible></Source>"
+              "<Source><Name>Computer</Name><Type>Digital</Type><Visible>true</Visible></Source></SourceList>")
+
+
+class SourceSwitchTest(unittest.TestCase):
+    """Seen live: a home automation switched a Linn to its optical input while
+    it played. The playlist stopped, Plexamp was told stopped, and dropped the
+    queue, so the music could not be resumed from it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._old_path = pa.settings.config_path
+        pa.settings.config_path = self.tmp.name
+
+    def tearDown(self):
+        pa.settings.config_path = self._old_path
+        self.tmp.cleanup()
+
+    def _run(self, *steps, after=None, wait=0.05):
+        async def run():
+            with mock.patch.object(pa, "SOURCE_SWITCH_SECONDS", 0.2), \
+                    mock.patch.object(pa, "SEEK_WAIT_SECONDS", 0.05):
+                a, player = adapter(FakeQueue(selected=5))
+                event(a, "Product", SourceXml=SOURCE_XML, SourceIndex=0)
+                await a._load()
+                await asyncio.sleep(0.01)
+                current = a._entry(item_id=1005).linn_id
+                event(a, "Playlist", TransportState="Playing", Id=current)
+                event(a, "Time", Seconds=42, Duration=200)
+                await asyncio.sleep(0.01)
+                for step in steps:
+                    step(a)
+                await asyncio.sleep(wait)
+                if after:
+                    await after(a, player)
+                return a, player, await a.get_state()
+        return asyncio.run(run())
+
+    def _input(self, a):
+        event(a, "Product", SourceIndex=2)
+        event(a, "Time", Seconds=166, Duration=0)
+
+    def _stopped(self, a):
+        event(a, "Playlist", TransportState="Stopped", Id=0)
+
+    def test_a_switch_to_an_input_keeps_the_queue_paused(self):
+        a, player, state = self._run(self._input, self._stopped)
+        self.assertEqual((state["state"], state["time"]), ("paused", 42000))
+
+    def test_the_switch_can_be_reported_after_the_stop(self):
+        a, player, state = self._run(self._stopped, self._input)
+        self.assertEqual((state["state"], state["time"]), ("paused", 42000))
+
+    def test_while_waiting_for_a_switch_controllers_are_told_paused(self):
+        a, player, state = self._run(self._stopped, wait=0.01)
+        self.assertEqual(state["state"], "paused")
+
+    def test_a_stop_with_no_switch_is_reported_once_the_wait_is_over(self):
+        a, player, state = self._run(self._stopped, wait=0.3)
+        self.assertEqual(state["state"], "stopped")
+
+    def test_a_stop_asked_for_is_reported_at_once(self):
+        async def stop(a, player):
+            await a.stop("plexamp")
+            event(a, "Playlist", TransportState="Stopped", Id=0)
+        a, player, state = self._run(after=stop)
+        self.assertEqual(state["state"], "stopped")
+
+    def test_play_selects_the_playlist_again_and_carries_on(self):
+        async def play(a, player):
+            player.calls.clear()
+            await a.play()
+            await asyncio.sleep(0.1)
+        a, player, state = self._run(self._input, self._stopped, after=play)
+        self.assertIn(("SetSourceBySystemName", "Playlist"), player.calls)
+        self.assertIn(("SeekSecondAbsolute", 42), player.calls)
+
+    def test_switching_while_stopped_changes_nothing(self):
+        async def run():
+            a, player = adapter(FakeQueue(selected=5))
+            event(a, "Product", SourceXml=SOURCE_XML, SourceIndex=0)
+            event(a, "Playlist", TransportState="Stopped", Id=0)
+            event(a, "Product", SourceIndex=2)
+            return await a.get_state()
+        self.assertEqual(asyncio.run(run())["state"], "stopped")
+
+    def test_the_playlist_source_is_found(self):
+        self.assertEqual(pa.playlist_source_index(SOURCE_XML), 0)
+        self.assertIsNone(pa.playlist_source_index(""))
+
+
+class AbsentPlayerTest(unittest.TestCase):
+    """Seen live: a Linn switched off at the wall was logged five times every
+    18 seconds, nearly 6,000 lines in a morning."""
+
+    def _device(self):
+        d = od.OpenHomeDevice("http://10.0.0.5/x.xml")
+        d.name, d.uuid = "Amp", "u1"
+        return d
+
+    def test_an_absent_player_is_tried_less_and_less_often(self):
+        d = self._device()
+        all_missing = list(od.EVENTED_SERVICES)
+        with mock.patch("builtins.print") as printed:
+            waits = [d._next_wait(all_missing) for _ in range(7)]
+        self.assertEqual(waits, [15, 30, 60, 120, 240, 300, 300])
+        self.assertEqual(printed.call_count, 1)
+
+    def test_coming_back_is_logged_and_resets_the_wait(self):
+        d = self._device()
+        with mock.patch("builtins.print") as printed:
+            for _ in range(3):
+                d._next_wait(list(od.EVENTED_SERVICES))
+            self.assertEqual(d._next_wait([]), od.SUBSCRIBE_SECONDS // 2)
+            self.assertEqual(d._next_wait(list(od.EVENTED_SERVICES)), od.RETRY_SECONDS)
+        self.assertIn("answering again", printed.call_args_list[1].args[0])
+
+    def test_a_player_that_said_goodbye_is_left_until_it_is_back(self):
+        d = self._device()
+        with mock.patch("builtins.print"):
+            d.said_goodbye()
+            self.assertEqual(d._next_wait(list(od.EVENTED_SERVICES)), od.MAX_RETRY_SECONDS)
+
+    def test_goodbye_is_heard_by_uuid(self):
+        import openhome.discover as odisc
+        player = mock.Mock(uuid="4c494e4e-1")
+        discover = odisc.SsdpDiscover(mock.AsyncMock())
+        bye = (b"NOTIFY * HTTP/1.1\r\nNT: upnp:rootdevice\r\nNTS: ssdp:byebye\r\n"
+               b"USN: uuid:4c494e4e-1::upnp:rootdevice\r\n\r\n")
+        with mock.patch.object(odisc, "devices", [player]):
+            odisc.AnnouncementProtocol(discover).datagram_received(bye, None)
+        player.said_goodbye.assert_called_once_with()
+
+    def test_an_absent_player_announcing_itself_is_checked_at_once(self):
+        async def run():
+            d = self._device()
+            with mock.patch("builtins.print"):
+                d._next_wait(list(od.EVENTED_SERVICES))
+            d._last_check = 0
+            d.check_soon()
+            d._check.clear()
+            d.check_soon()  # within the minute, but the player was absent
+            return d._check.is_set()
+        self.assertTrue(asyncio.run(run()))
+
+
 if __name__ == "__main__":
     unittest.main()

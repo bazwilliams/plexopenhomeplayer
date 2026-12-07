@@ -1,4 +1,5 @@
 import asyncio
+import re
 from time import monotonic
 from urllib.parse import quote
 from xml.sax.saxutils import escape
@@ -119,6 +120,13 @@ LOAD_GRACE_SECONDS = 15
 # How long to watch a player after putting its queue back, in case it starts
 # playing by itself.
 RESTORE_SETTLE_SECONDS = 3
+# How long after the playlist stops by itself a switch to another source (an
+# input, radio) still counts as the reason. The player reports the two
+# separately, in either order. Until then controllers are told paused, not
+# stopped, since stopped makes Plexamp drop the queue.
+SOURCE_SWITCH_SECONDS = 3
+
+ACTIVE_STATES = ("PLAYING", "PAUSED_PLAYBACK", "TRANSITIONING")
 
 # How long a load waits for the player to start the track before seeking into
 # it. A seek sent while the player is still buffering the track is accepted and
@@ -148,6 +156,15 @@ def adapter_by_device(device, query_params: QueryParams = None):
 def remove_adapter(adapter):
     adapter.stop_plex_tv_notify()
     del adapters[adapter.device.uuid]
+
+
+def playlist_source_index(source_xml):
+    """The index of the Playlist source in Product's SourceXml, or None."""
+    sources = re.findall(r"<Source>(.*?)</Source>", source_xml or "", re.S)
+    for i, source in enumerate(sources):
+        if re.search(r"<Type>\s*Playlist\s*</Type>", source):
+            return i
+    return None
 
 
 def window_offsets(current, total, wrap=False):
@@ -206,6 +223,7 @@ class LinnState(object):
         self.duration = 0
         self.track_id = 0
         self.id_array = None
+        self.source_index = None
 
 
 class WindowEntry(object):
@@ -262,6 +280,15 @@ class PlexLinnAdapter(object):
         # its playlist and reported paused there until played or stopped.
         self._resume_from = None
         self._restoring = False
+        # Which of the player's sources is its playlist, from its SourceXml.
+        self._playlist_source = None
+        # Seconds into the track, as the playlist last reported it; Time
+        # events from other sources are not counted.
+        self._playlist_seconds = 0
+        # (when, seconds into the track) after the playlist stopped without
+        # being told to, while that may yet turn out to be a source switch.
+        self._unexpected_stop = None
+        self._stop_requested_at = 0
         device.listeners.append(self.on_event)
 
     # --- events from the player -------------------------------------------------
@@ -281,6 +308,10 @@ class PlexLinnAdapter(object):
                     if new == "PLAYING" and not self._restoring:
                         # Played from the player's own app.
                         self._resume_from = None
+                        self._unexpected_stop = None
+                    if new == "STOPPED" and before in ACTIVE_STATES and not self._loading \
+                            and monotonic() - self._stop_requested_at > SOURCE_SWITCH_SECONDS:
+                        self._stopped_by_itself()
             if "IdArray" in props:
                 s.id_array = decode_id_array(props["IdArray"])
                 present = set(s.id_array)
@@ -300,6 +331,17 @@ class PlexLinnAdapter(object):
                     s.track_id = new_id
                     changed.add("current_uri")
                     asyncio.create_task(self._on_track_changed(new_id))
+        elif service == "Product":
+            if "SourceXml" in props:
+                self._playlist_source = playlist_source_index(props["SourceXml"])
+            if "SourceIndex" in props:
+                was_on = self._on_playlist()
+                s.source_index = int(props["SourceIndex"] or 0)
+                if was_on is not False and self._on_playlist() is False and self._left_playlist():
+                    changed.add("state")
+        elif service == "Time" and self._on_playlist() is False:
+            # Another source's time, such as an input's.
+            pass
         elif service == "Time":
             if "Duration" in props:
                 s.duration = int(props["Duration"] or 0) * 1000
@@ -310,6 +352,7 @@ class PlexLinnAdapter(object):
                 if seconds:
                     self._last_seconds = seconds
                 s.elapsed = seconds * 1000
+                self._playlist_seconds = seconds
         elif service == "Volume":
             if "VolumeMax" in props and int(props["VolumeMax"] or 0) > 0:
                 self._volume_max = int(props["VolumeMax"])
@@ -323,6 +366,61 @@ class PlexLinnAdapter(object):
             self._settle_loading()
         if changed:
             self._wake(changed)
+
+    def _on_playlist(self):
+        """Whether the player is on its playlist source; None if not known."""
+        if self.state.source_index is None or self._playlist_source is None:
+            return None
+        return self.state.source_index == self._playlist_source
+
+    def _stopped_by_itself(self):
+        """The playlist stopped without being told to: at the end of the queue,
+        from the player's app, or because another source was selected."""
+        on_playlist = self._on_playlist()
+        if on_playlist is False:
+            # The switch was reported first.
+            self._switched_away(self._playlist_seconds)
+            return
+        if on_playlist is None:
+            # A player that does not say which source it is on.
+            return
+        self._unexpected_stop = (monotonic(), self._playlist_seconds)
+        try:
+            # Tell controllers stopped once the wait is over, unless a source
+            # switch turned up meanwhile.
+            asyncio.get_running_loop().call_later(SOURCE_SWITCH_SECONDS, self._wake, {"state"})
+        except RuntimeError:
+            pass
+
+    def _left_playlist(self):
+        """The player switched from its playlist to another source. Returns
+        whether controllers are now to be told paused."""
+        if self.queue is None or self._loading:
+            return False
+        recent = self._recent_unexpected_stop()
+        if recent is not None:
+            self._switched_away(recent)
+            return True
+        if self.state.state in ACTIVE_STATES:
+            # The playlist's Stopped is still to come.
+            self._switched_away(self._playlist_seconds)
+            return True
+        return False
+
+    def _switched_away(self, seconds):
+        """Something else took the player over, such as an input selected by
+        a home automation. Keep the queue, paused where it was, so play carries
+        on: it reloads the playlist there and selects it again."""
+        self._unexpected_stop = None
+        if self.queue is None or self._resume_from is not None:
+            return
+        self._resume_from = seconds
+        print(f"{self.device.name} switched to another source, keeping its queue paused {seconds}s in")
+
+    def _recent_unexpected_stop(self):
+        if self._unexpected_stop and monotonic() - self._unexpected_stop[0] < SOURCE_SWITCH_SECONDS:
+            return self._unexpected_stop[1]
+        return None
 
     def _playlist_lost(self, present, before):
         """Whether the player came back from losing contact (a power cut or a
@@ -804,6 +902,8 @@ class PlexLinnAdapter(object):
         """
         redundant = self.state.state == "STOPPED" and not self._loading
         self._loading = None
+        self._stop_requested_at = monotonic()
+        self._unexpected_stop = None
         if self._resume_from is not None:
             # Stopping a restored queue: it was only reported paused.
             self._resume_from = None
@@ -921,6 +1021,9 @@ class PlexLinnAdapter(object):
             return self._loading
         if self._resuming():
             return "paused"
+        if self.state.state == "STOPPED" and self._recent_unexpected_stop() is not None:
+            # Perhaps a source switch, still to be reported.
+            return "paused"
         return PLEX_STATES.get(self.state.state)
 
     async def get_pms_state(self):
@@ -931,6 +1034,13 @@ class PlexLinnAdapter(object):
         d['X-Plex-Token'] = self.plex_lib.token
         return d
 
+    def _reported_elapsed(self):
+        if self._resuming():
+            return self._resume_from * 1000
+        if self.state.state == "STOPPED" and self._recent_unexpected_stop() is not None:
+            return self._recent_unexpected_stop() * 1000
+        return self.state.elapsed
+
     async def get_state(self):
         if self.queue is None:
             return {}
@@ -940,8 +1050,7 @@ class PlexLinnAdapter(object):
         track_info = await self.queue.get_track_info()
         state = {
             'state': self.plex_state,
-            'time': clamp_elapsed(self._resume_from * 1000 if self._resuming() else self.state.elapsed,
-                                  track_info.get('duration')),
+            'time': clamp_elapsed(self._reported_elapsed(), track_info.get('duration')),
             'volume': self.state.volume,
             'mute': self.state.muted,
             'shuffle': shuffle,
