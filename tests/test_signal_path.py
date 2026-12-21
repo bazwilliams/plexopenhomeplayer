@@ -57,7 +57,7 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(output["label"], "Linn HiFi")
         self.assertEqual(output["detail"], "OpenHome, decoding FLAC")
         self.assertEqual(output["in"], source["out"])
-        self.assertEqual(output["out"], {"rate": 44100, "channels": 2})
+        self.assertEqual(output["out"], {"rate": 44100, "channels": 2, "bits": 16, "encoding": "int16"})
 
     def test_hi_res(self):
         path = self.build(flac_track(rate=192000, bits=24), info(rate=192000, bits=24))

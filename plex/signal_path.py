@@ -147,7 +147,8 @@ def build(source, decoded, renderer_name):
         if not _matches(source, decoded):
             output["grade"] = "highQuality"
     output["in"] = _pcm(received, channels)
-    output["out"] = {k: v for k, v in output["in"].items() if k in ("rate", "channels")}
+    # With the bit depth, which Plexamp shows against the output.
+    output["out"] = dict(output["in"])
     stages.append(output)
 
     worst = min(range(len(stages)), key=lambda i: GRADES.index(stages[i]["grade"]))
