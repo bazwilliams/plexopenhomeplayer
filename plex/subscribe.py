@@ -2,6 +2,7 @@ import asyncio
 from time import monotonic
 
 from plex.adapters import adapter_by_device
+from plex.signal_path import timeline_attribute
 from utils import subscriber_send_headers, pms_header, g, brief_error
 from settings import settings
 from openhome import devices, get_device_by_uuid
@@ -43,7 +44,7 @@ TIMELINE_DISCONNECTED = '<MediaContainer commandID="{command_id}" disconnected="
 CONTROLLABLE = 'playPause,stop,volume,shuffle,repeat,seekTo,skipPrevious,skipNext,stepBack,stepForward'
 
 TIMELINE_PLAYING = '<MediaContainer commandID="{command_id}"><Timeline controllable="' + CONTROLLABLE + '" ' \
-                   'type="music" {parameters}/><Timeline type="video" state="stopped"/><Timeline type="photo" ' \
+                   'type="music" {parameters}{signal_path}/><Timeline type="video" state="stopped"/><Timeline type="photo" ' \
                    'state="stopped"/></MediaContainer> '
 
 
@@ -175,6 +176,7 @@ class SubscribeManager(object):
             return stopped_timeline(adapter)
         state['itemType'] = 'music'
         xml = TIMELINE_PLAYING.format(parameters=" ".join([f'{k}="{v}"' for k, v in state.items()]),
+                                      signal_path=timeline_attribute(device),
                                       command_id="{command_id}")
         return xml
 

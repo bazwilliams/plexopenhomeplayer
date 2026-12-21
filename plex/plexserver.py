@@ -10,6 +10,7 @@ import asyncio
 import json
 from plex.adapters import adapter_by_device
 from plex.gdm import PlexGDM
+from plex.signal_path import fixed_signal_path
 from fastapi.templating import Jinja2Templates
 from plex import pin_login
 from datetime import datetime, timedelta
@@ -522,16 +523,7 @@ async def signal_path(request: Request, target_uuid: str = Header(None, alias="x
     device = await get_device_by_uuid(target_uuid)
     if not settings.signal_path_experimental or device is None:
         raise HTTPException(404, "no signal path")
-    pcm = {"rate": 44100, "channels": 2, "bits": 16, "encoding": "int16"}
-    body = {
-        "version": 1, "bitPerfect": True, "grade": "lossless", "gradeCause": {"stage": 0},
-        "stages": [
-            {"type": "source", "label": "FLAC", "detail": "test path", "out": pcm, "grade": "lossless"},
-            {"type": "output", "label": device.name, "detail": "OpenHome", "in": pcm,
-             "out": {"rate": 44100, "channels": 2}, "grade": "lossless"},
-        ],
-    }
-    return Response(json.dumps(body), media_type="application/json",
+    return Response(json.dumps(fixed_signal_path(device)), media_type="application/json",
                     headers=plex_server_response_headers(device))
 
 

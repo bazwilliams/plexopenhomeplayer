@@ -81,5 +81,26 @@ class SignalPathEndpointTest(unittest.TestCase):
         self.assertNotIn("bits", body["stages"][-1]["out"])
 
 
+
+class TimelineAttributeTest(unittest.TestCase):
+    def tearDown(self):
+        settings.signal_path_experimental = False
+
+    def test_absent_when_switched_off(self):
+        from plex.signal_path import timeline_attribute
+        settings.signal_path_experimental = False
+        self.assertEqual(timeline_attribute(FakeDevice()), "")
+
+    def test_round_trips_through_the_timeline_xml(self):
+        import xml.etree.ElementTree as ET
+        from plex.signal_path import timeline_attribute, fixed_signal_path
+        from plex.subscribe import TIMELINE_PLAYING
+        settings.signal_path_experimental = True
+        xml = TIMELINE_PLAYING.format(parameters='state="playing" time="0"',
+                                      signal_path=timeline_attribute(FakeDevice()), command_id="1")
+        music = ET.fromstring(xml.strip()).find("Timeline[@type='music']")
+        self.assertEqual(json.loads(music.get("signalPath")), fixed_signal_path(FakeDevice()))
+
+
 if __name__ == "__main__":
     unittest.main()
