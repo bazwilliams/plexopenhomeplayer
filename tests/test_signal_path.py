@@ -150,10 +150,13 @@ class AdapterTest(unittest.TestCase):
         self.assertIsNone(self.path())
 
 
-def exakt_settings(enabled=True, room_filters=2, sos=2):
-    bells = "".join(f"<FilterBell><FrequencyHz>{60 + i}</FrequencyHz><Q>12</Q><GainDb>-3</GainDb></FilterBell>"
-                    for i in range(room_filters))
-    sos_xml = "".join("<sos><type>6</type><f1>120</f1></sos>" for _ in range(sos))
+def exakt_settings(enabled=True, room_filters=2, sos=2, modes=None):
+    modes = modes if modes is not None else [(58.349, -3.407), (70.313, -5.027)][:room_filters]
+    bells = "".join(f"<FilterBell><FrequencyHz>{f}</FrequencyHz><Q>12</Q><GainDb>{g}</GainDb></FilterBell>"
+                    for f, g in modes)
+    # Unused filter slots (type 0) pad each channel, as on a Linn.
+    sos_xml = "".join("<sos><type>6</type><f1>120</f1></sos>" for _ in range(sos)) \
+        + "<sos><type>0</type><f1>1</f1></sos>" * 3
     return (f"<Settings><DeviceSettings><id>linn.co.uk/internal</id><info><eq>"
             f"<design><channel><index>1</index>{sos_xml}</channel></design>"
             f"<Optimisation version=\"7\"><RoomModeOptimisations><RoomModeOpt><Channel>FrontLeft</Channel>"
@@ -166,7 +169,19 @@ class SpaceOptimisationTest(unittest.TestCase):
     def test_on_with_room_mode_filters(self):
         stage = sp.space_optimisation(exakt_settings())
         self.assertEqual(stage, {"type": "processing", "label": "Space Optimisation",
-                                 "detail": "2 room mode filters", "grade": "enhanced"})
+                                 "detail": "58 Hz \u22123.4 dB, 70 Hz \u22125.0 dB", "grade": "enhanced"})
+
+    def test_both_channels_count_once(self):
+        stage = sp.space_optimisation(exakt_settings(modes=[(70.313, -5.027), (58.349, -3.407),
+                                                              (70.556, -5.057), (58.349, -3.407)]))
+        self.assertEqual(stage["detail"], "58 Hz \u22123.4 dB, 70 Hz \u22125.1 dB")
+
+    def test_many_modes_are_summarised(self):
+        stage = sp.space_optimisation(exakt_settings(modes=[(42, -2), (58, -3.4), (70, -5), (95, -6.2)]))
+        self.assertEqual(stage["detail"], "4 room modes, 42\u201395 Hz, up to \u22126.2 dB")
+
+    def test_empty_slots_are_not_filters(self):
+        self.assertIsNone(sp.space_optimisation(exakt_settings(room_filters=0, sos=0)))
 
     def test_off(self):
         self.assertIsNone(sp.space_optimisation(exakt_settings(enabled=False)))

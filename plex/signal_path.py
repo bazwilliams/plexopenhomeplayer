@@ -136,12 +136,44 @@ def space_optimisation(settings_xml):
     enabled = root.find(".//Configuration/Enabled")
     if enabled is None or (enabled.text or "").strip().lower() != "true":
         return None
-    room_filters = len(root.findall(".//RoomModeOptimisations//FilterBell"))
-    in_use = len(root.findall(".//eq/design/channel/sos"))
-    if not room_filters and not in_use:
+    modes = _room_modes(root)
+    # Each channel has a fixed number of filter slots; unused ones are type 0.
+    in_use = [s for s in root.findall(".//eq/design/channel/sos") if (s.findtext("type") or "0").strip() != "0"]
+    if not modes and not in_use:
         return None
-    detail = f"{room_filters} room mode filter{'s' if room_filters != 1 else ''}" if room_filters else "Linn"
-    return {"type": "processing", "label": "Space Optimisation", "detail": detail, "grade": "enhanced"}
+    return {"type": "processing", "label": "Space Optimisation", "detail": _modes_detail(modes),
+            "grade": "enhanced"}
+
+
+def _room_modes(root):
+    """The room modes corrected, as [(Hz, dB)], merging the channels' filters
+    for the same mode (within 2 Hz) and keeping the deeper cut."""
+    modes = []
+    for bell in root.findall(".//RoomModeOptimisations//FilterBell"):
+        try:
+            hz, db = float(bell.findtext("FrequencyHz")), float(bell.findtext("GainDb"))
+        except (TypeError, ValueError):
+            continue
+        for i, (f, g) in enumerate(modes):
+            if abs(f - hz) <= 2:
+                modes[i] = (f, min(g, db))
+                break
+        else:
+            modes.append((hz, db))
+    return sorted(modes)
+
+
+def _db(value):
+    return f"{value:+.1f} dB".replace("-", "\u2212")
+
+
+def _modes_detail(modes):
+    if not modes:
+        return "Linn"
+    if len(modes) <= 3:
+        return ", ".join(f"{f:.0f} Hz {_db(g)}" for f, g in modes)
+    deepest = min(g for _, g in modes)
+    return f"{len(modes)} room modes, {modes[0][0]:.0f}\u2013{modes[-1][0]:.0f} Hz, up to {_db(deepest)}"
 
 
 def build(source, decoded, renderer_name, processing=()):
