@@ -5,14 +5,16 @@ music timeline, holding the JSON that `/player/signalPath` also returns. See
 docs/specs/signal-path-protocol.md for the format, as Plexamp's own players
 send it.
 
-A player here has two stages: the source, from the Plex track's media
-details, and the output, the OpenHome player, from what its Info service says
-it is decoding. Players are always given the original file, so nothing
-happens between the two that this app could report. What the player does
-after decoding (its volume, room optimisation, sample rate conversion) is
-not visible through OpenHome, so the path is never reported bit-perfect.
+A player's path starts with the source, from the Plex track's media details,
+and ends with the OpenHome player, from what its Info service says it is
+decoding. Players are always given the original file. In between come any
+processing stages the player is known to apply: a Linn's Space Optimisation,
+read from its Exakt2 service. Anything else a player does after decoding (its
+volume, sample rate conversion) is not visible, so the path is never
+reported bit-perfect.
 """
 import json
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Optional
 from xml.sax.saxutils import quoteattr
@@ -122,8 +124,31 @@ def _matches(source, decoded):
     return True
 
 
-def build(source, decoded, renderer_name):
-    """The signal path in Plexamp's format, or None without a source."""
+def space_optimisation(settings_xml):
+    """A Space Optimisation stage from a Linn's Exakt2 device settings, or None
+    if it is off or changes nothing."""
+    if not settings_xml:
+        return None
+    try:
+        root = ET.fromstring(settings_xml)
+    except ET.ParseError:
+        return None
+    enabled = root.find(".//Configuration/Enabled")
+    if enabled is None or (enabled.text or "").strip().lower() != "true":
+        return None
+    room_filters = len(root.findall(".//RoomModeOptimisations//FilterBell"))
+    in_use = len(root.findall(".//eq/design/channel/sos"))
+    if not room_filters and not in_use:
+        return None
+    detail = f"{room_filters} room mode filter{'s' if room_filters != 1 else ''}" if room_filters else "Linn"
+    return {"type": "processing", "label": "Space Optimisation", "detail": detail, "grade": "enhanced"}
+
+
+def build(source, decoded, renderer_name, processing=()):
+    """The signal path in Plexamp's format, or None without a source.
+
+    `processing` holds the stages the player applies after decoding, each
+    with its type, label, detail and grade; their formats are filled in."""
     if source is None:
         return None
     channels = source.channels
@@ -149,6 +174,8 @@ def build(source, decoded, renderer_name):
     output["in"] = _pcm(received, channels)
     # With the bit depth, which Plexamp shows against the output.
     output["out"] = dict(output["in"])
+    for step in processing:
+        stages.append(dict(step, **{"in": dict(output["in"]), "out": dict(output["in"])}))
     stages.append(output)
 
     worst = min(range(len(stages)), key=lambda i: GRADES.index(stages[i]["grade"]))

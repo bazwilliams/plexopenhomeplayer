@@ -19,6 +19,10 @@ OPENHOME_PREFIX = "urn:av-openhome-org:service:"
 # follow the player without polling it.
 REQUIRED_SERVICES = ("Product", "Playlist", "Time", "Info", "Volume")
 EVENTED_SERVICES = REQUIRED_SERVICES
+# Linn's own services, used when a player has them: Exakt2 holds its Space
+# Optimisation settings and says when they change.
+LINN_PREFIX = "urn:linn-co-uk:service:"
+LINN_SERVICES = ("Exakt2",)
 
 SUBSCRIBE_SECONDS = 300
 # How soon to try again after a subscription failed.
@@ -121,7 +125,11 @@ class OpenHomeDevice(object):
         services = {}
         for block in re.findall(r"<service>(.*?)</service>", xml, re.S):
             service_type = re.search(r"<serviceType>\s*([^<\s]+)", block)
-            if not service_type or not service_type.group(1).startswith(OPENHOME_PREFIX):
+            if not service_type:
+                continue
+            kind = service_type.group(1)
+            if not kind.startswith(OPENHOME_PREFIX) and not (
+                    kind.startswith(LINN_PREFIX) and kind.split(":")[-2] in LINN_SERVICES):
                 continue
             control = re.search(r"<controlURL>\s*([^<\s]+)", block)
             event = re.search(r"<eventSubURL>\s*([^<\s]+)", block)
@@ -165,12 +173,18 @@ class OpenHomeDevice(object):
 
     async def _subscribe_loop(self):
         while True:
-            await asyncio.gather(*[self._subscribe(s) for s in EVENTED_SERVICES])
+            evented = self.evented_services
+            await asyncio.gather(*[self._subscribe(s) for s in evented])
             # A failed renewal leaves the old subscription running out half way
             # through the usual wait, so one more failure would mean a gap in
             # events. Try again soon instead.
-            missing = [s for s in EVENTED_SERVICES if not self._sids.get(s)]
+            missing = [s for s in evented if not self._sids.get(s)]
             await self._wait(self._next_wait(missing))
+
+    @property
+    def evented_services(self):
+        """The services to follow: OpenHome's, and Linn's where it has them."""
+        return EVENTED_SERVICES + tuple(s for s in LINN_SERVICES if s in (self.services or {}))
 
     def _next_wait(self, missing):
         """How long until the next round, logging a player going and coming back."""
@@ -180,7 +194,7 @@ class OpenHomeDevice(object):
             self._failed_rounds = 0
             self._said_goodbye = False
             return SUBSCRIBE_SECONDS // 2
-        if len(missing) < len(EVENTED_SERVICES):
+        if len(missing) < len(self.evented_services):
             # Some subscriptions made: a busy player, not an absent one.
             return RETRY_SECONDS
         self._failed_rounds += 1

@@ -7,7 +7,10 @@ from dotmap import DotMap
 
 import plex.signal_path as sp
 from plex.subscribe import TIMELINE_PLAYING
-from tests.test_openhome import FakeQueue, adapter, event
+from unittest import mock
+
+import openhome.device as od
+from tests.test_openhome import FakeQueue, FakeResponse, DESCRIPTION, adapter, event, service
 
 
 def flac_track(i=1, rate=44100, bits=16, codec="flac", kbps=792):
@@ -145,6 +148,131 @@ class AdapterTest(unittest.TestCase):
     def test_no_queue(self):
         self.a.queue = None
         self.assertIsNone(self.path())
+
+
+def exakt_settings(enabled=True, room_filters=2, sos=2):
+    bells = "".join(f"<FilterBell><FrequencyHz>{60 + i}</FrequencyHz><Q>12</Q><GainDb>-3</GainDb></FilterBell>"
+                    for i in range(room_filters))
+    sos_xml = "".join("<sos><type>6</type><f1>120</f1></sos>" for _ in range(sos))
+    return (f"<Settings><DeviceSettings><id>linn.co.uk/internal</id><info><eq>"
+            f"<design><channel><index>1</index>{sos_xml}</channel></design>"
+            f"<Optimisation version=\"7\"><RoomModeOptimisations><RoomModeOpt><Channel>FrontLeft</Channel>"
+            f"<AdjustedFilters>{bells}</AdjustedFilters></RoomModeOpt></RoomModeOptimisations></Optimisation>"
+            f"<Configuration version=\"2\"><Enabled>{'true' if enabled else 'false'}</Enabled></Configuration>"
+            f"</eq></info></DeviceSettings></Settings>")
+
+
+class SpaceOptimisationTest(unittest.TestCase):
+    def test_on_with_room_mode_filters(self):
+        stage = sp.space_optimisation(exakt_settings())
+        self.assertEqual(stage, {"type": "processing", "label": "Space Optimisation",
+                                 "detail": "2 room mode filters", "grade": "enhanced"})
+
+    def test_off(self):
+        self.assertIsNone(sp.space_optimisation(exakt_settings(enabled=False)))
+
+    def test_on_but_changing_nothing(self):
+        self.assertIsNone(sp.space_optimisation(exakt_settings(room_filters=0, sos=0)))
+
+    def test_filters_without_room_modes(self):
+        self.assertEqual(sp.space_optimisation(exakt_settings(room_filters=0))["detail"], "Linn")
+
+    def test_unreadable(self):
+        self.assertIsNone(sp.space_optimisation(None))
+        self.assertIsNone(sp.space_optimisation("<Settings>"))
+        self.assertIsNone(sp.space_optimisation("<Settings/>"))
+
+    def test_in_the_path(self):
+        stage = sp.space_optimisation(exakt_settings())
+        path = sp.build(sp.source_format(flac_track()), sp.decoded_format(info()), "Linn HiFi", [stage])
+        self.assertEqual([s["type"] for s in path["stages"]], ["source", "processing", "output"])
+        self.assertEqual(path["grade"], "enhanced")
+        self.assertEqual(path["gradeCause"], {"stage": 1})
+        self.assertEqual(path["stages"][1]["in"], path["stages"][2]["in"])
+        # The stage passed in is not changed.
+        self.assertNotIn("in", stage)
+
+    def test_a_mismatch_still_counts_for_more(self):
+        stage = sp.space_optimisation(exakt_settings())
+        path = sp.build(sp.source_format(flac_track(rate=96000, bits=24)), sp.decoded_format(info(rate=48000)),
+                        "Linn HiFi", [stage])
+        self.assertEqual(path["grade"], "highQuality")
+        self.assertEqual(path["gradeCause"], {"stage": 2})
+
+
+class ExaktAdapterTest(unittest.TestCase):
+    def setUp(self):
+        self.queue = FakeQueue()
+        self.queue.tracks = [flac_track(i) for i in range(3)]
+        self.a, self.player = adapter(self.queue)
+        self.settings = exakt_settings()
+        self.reads = 0
+        base = self.player.action
+
+        async def action(service, name, **args):
+            if service == "Exakt2" and name == "GetDeviceSettings":
+                self.reads += 1
+                if isinstance(self.settings, Exception):
+                    raise self.settings
+                return {"Settings": self.settings}
+            return await base(service, name, **args)
+        self.player.action = action
+
+    def run_events(self, *seqs):
+        async def run():
+            for seq in seqs:
+                event(self.a, "Exakt2", SettingsChangedSeq=seq)
+                await asyncio.sleep(0.01)
+            return await self.a.signal_path()
+        return asyncio.run(run())
+
+    def test_read_when_the_player_reports_its_settings(self):
+        path = self.run_events(1)
+        self.assertEqual([s["label"] for s in path["stages"]], ["FLAC", "Space Optimisation", "Amp"])
+        self.assertEqual(path["grade"], "enhanced")
+
+    def test_read_again_only_when_they_change(self):
+        self.run_events(1, 1, 1)
+        self.assertEqual(self.reads, 1)
+        self.settings = exakt_settings(enabled=False)
+        path = self.run_events(2)
+        self.assertEqual(self.reads, 2)
+        self.assertEqual(len(path["stages"]), 2)
+
+    def test_a_player_without_exakt2_has_no_step(self):
+        path = asyncio.run(self.a.signal_path())
+        self.assertEqual(self.reads, 0)
+        self.assertEqual([s["type"] for s in path["stages"]], ["source", "output"])
+
+    def test_a_failed_read_leaves_the_step_out(self):
+        self.settings = RuntimeError("player busy")
+        path = self.run_events(1)
+        self.assertEqual(len(path["stages"]), 2)
+
+
+def linn_service(name):
+    return (f"<service><serviceType>urn:linn-co-uk:service:{name}:4</serviceType>"
+            f"<controlURL>/dev/{name}/control</controlURL><eventSubURL>/dev/{name}/event</eventSubURL></service>")
+
+
+class ExaktServiceTest(unittest.TestCase):
+    def device(self, extra=""):
+        d = od.OpenHomeDevice("http://10.0.0.5:55178/x/device.xml")
+        services = "".join(service(s) for s in ("Product", "Playlist", "Time", "Info", "Volume")) + extra
+        http = mock.Mock(get=lambda *a, **k: FakeResponse(DESCRIPTION.format(services=services)))
+        with mock.patch.object(od, "session", lambda: http):
+            asyncio.run(d.get_data())
+        return d
+
+    def test_followed_where_the_player_has_it(self):
+        d = self.device(linn_service("Exakt2") + linn_service("Configuration"))
+        self.assertIn("Exakt2", d.services)
+        self.assertNotIn("Configuration", d.services)
+        self.assertEqual(d.evented_services, od.EVENTED_SERVICES + ("Exakt2",))
+
+    def test_not_otherwise(self):
+        d = self.device()
+        self.assertEqual(d.evented_services, od.EVENTED_SERVICES)
 
 
 if __name__ == "__main__":
