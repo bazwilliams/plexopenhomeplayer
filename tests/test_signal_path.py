@@ -182,21 +182,21 @@ class LinnStagesTest(unittest.TestCase):
     def test_space_optimisation(self):
         stages = sp.linn_stages(exakt_settings())
         self.assertEqual(stages, [{"type": "processing", "label": "Space Optimisation",
-                                   "detail": "58 Hz −3.4 dB, 70 Hz −5.0 dB, boundary −4.1 dB",
+                                   "detail": "Modes 58, 70 Hz; boundary −4.1 dB",
                                    "grade": "enhanced"}])
 
     def test_both_channels_count_once(self):
         stages = sp.linn_stages(exakt_settings(modes=[(70.313, -5.027), (58.349, -3.407),
                                                       (70.556, -5.057), (58.349, -3.407)], boundary=()))
-        self.assertEqual(labels(stages)["Space Optimisation"], "58 Hz −3.4 dB, 70 Hz −5.1 dB")
+        self.assertEqual(labels(stages)["Space Optimisation"], "Modes 58, 70 Hz")
 
     def test_many_modes_are_summarised(self):
         stages = sp.linn_stages(exakt_settings(modes=[(42, -2), (58, -3.4), (70, -5), (95, -6.2)], boundary=()))
-        self.assertEqual(labels(stages)["Space Optimisation"], "4 room modes, 42–95 Hz, up to −6.2 dB")
+        self.assertEqual(labels(stages)["Space Optimisation"], "4 modes 42–95 Hz")
 
     def test_boundary_only(self):
         self.assertEqual(labels(sp.linn_stages(exakt_settings(room_filters=0)))["Space Optimisation"],
-                         "boundary −4.1 dB")
+                         "Boundary −4.1 dB")
 
     def test_off(self):
         self.assertEqual(sp.linn_stages(exakt_settings(enabled=False)), [])
@@ -208,18 +208,23 @@ class LinnStagesTest(unittest.TestCase):
         stages = sp.linn_stages(exakt_settings(custom=HIFI_CUSTOM))
         self.assertEqual([s["label"] for s in stages], ["Custom filters", "Space Optimisation"])
         self.assertEqual(stages[0]["detail"],
-                         "Bass +1.0 dB below 80 Hz, Treble +0.5 dB above 10 kHz, Roll-on at 30 Hz")
+                         "Bass +1 dB, treble +0.5 dB, roll-on 30 Hz")
         self.assertEqual(stages[0]["grade"], "enhanced")
 
     def test_custom_filters_on_one_speaker(self):
         stages = sp.linn_stages(exakt_settings(
             enabled=False, custom="<BassShelf><Channel>FL</Channel><F>80</F><K>-2</K></BassShelf>"))
-        self.assertEqual(labels(stages), {"Custom filters": "Bass −2.0 dB below 80 Hz (left)"})
+        self.assertEqual(labels(stages), {"Custom filters": "Bass −2 dB (L)"})
 
     def test_shelves_at_zero_are_not_filters(self):
         stages = sp.linn_stages(exakt_settings(
             enabled=False, custom="<BassShelf><F>100</F><K>0</K></BassShelf><TrebleShelf><F>10000</F><K>0</K></TrebleShelf>"))
         self.assertEqual(stages, [])
+
+    def test_details_fit_on_the_phone(self):
+        for stage in sp.linn_stages(exakt_settings(custom=HIFI_CUSTOM,
+                                                   modes=[(42, -2), (58, -3.4), (70, -5), (95, -6.2)])):
+            self.assertLessEqual(len(stage["detail"]), 42, stage["detail"])
 
     def test_unreadable(self):
         self.assertEqual(sp.linn_stages(None), [])

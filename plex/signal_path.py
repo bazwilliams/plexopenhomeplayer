@@ -149,17 +149,24 @@ def _hz(value):
 
 
 def _channels(element):
-    """' (left)' or ' (right)' for a filter on one front channel only."""
+    """' (L)' or ' (R)' for a filter on one front channel only."""
     channels = set((element.findtext("Channel") or "").split(":")) - {""}
     if channels == {"FL"}:
-        return " (left)"
+        return " (L)"
     if channels == {"FR"}:
-        return " (right)"
+        return " (R)"
     return ""
 
 
+def _sentence(parts):
+    """Details are short (Plexamp cuts them off at about 45 characters)."""
+    text = ", ".join(parts)
+    return text[:1].upper() + text[1:]
+
+
 def custom_filters(root):
-    """The Custom filters stage (bass and treble shelves, roll-on), or None."""
+    """The Custom filters stage (bass and treble shelves, roll-on), or None.
+    The shelves' corner frequencies are left out to keep the detail short."""
     config = root.find(".//Configuration/CustomFilters")
     if config is None:
         return None
@@ -167,17 +174,17 @@ def custom_filters(root):
     for f in config:
         freq = _float(f, "F")
         gain = _float(f, "K")
-        if f.tag == "BassShelf" and gain and freq:
-            parts.append(f"Bass {_db(gain)} below {_hz(freq)}{_channels(f)}")
-        elif f.tag == "TrebleShelf" and gain and freq:
-            parts.append(f"Treble {_db(gain)} above {_hz(freq)}{_channels(f)}")
+        if f.tag == "BassShelf" and gain:
+            parts.append(f"bass {_db(gain)}{_channels(f)}")
+        elif f.tag == "TrebleShelf" and gain:
+            parts.append(f"treble {_db(gain)}{_channels(f)}")
         elif f.tag == "SecondOrderRollOn" and freq:
-            parts.append(f"Roll-on at {_hz(freq)}{_channels(f)}")
+            parts.append(f"roll-on {_hz(freq)}{_channels(f)}")
         elif f.tag not in ("Version", "BassShelf", "TrebleShelf", "SecondOrderRollOn") and len(f):
             parts.append(f.tag)
     if not parts:
         return None
-    return {"type": "processing", "label": "Custom filters", "detail": ", ".join(parts), "grade": "enhanced"}
+    return {"type": "processing", "label": "Custom filters", "detail": _sentence(parts), "grade": "enhanced"}
 
 
 def space_optimisation(root):
@@ -189,10 +196,11 @@ def space_optimisation(root):
     boundary = [g for g in (_float(f, "GainDb") for f in root.findall(".//BoundaryOptimisation/Filter")) if g]
     if not modes and not boundary:
         return None
-    detail = _modes_detail(modes) if modes else ""
+    parts = [_modes_detail(modes)] if modes else []
     if boundary:
-        detail += (", " if detail else "") + f"boundary {_db(min(boundary))}"
-    return {"type": "processing", "label": "Space Optimisation", "detail": detail, "grade": "enhanced"}
+        parts.append(f"boundary {_db(min(boundary))}")
+    return {"type": "processing", "label": "Space Optimisation", "detail": _sentence(parts).replace(", b", "; b"),
+            "grade": "enhanced"}
 
 
 def _room_modes(root):
@@ -214,14 +222,14 @@ def _room_modes(root):
 
 
 def _db(value):
-    return f"{value:+.1f} dB".replace("-", "\u2212")
+    return f"{round(value, 1):+g} dB".replace("-", "\u2212")
 
 
 def _modes_detail(modes):
+    """The room modes corrected, by frequency."""
     if len(modes) <= 3:
-        return ", ".join(f"{f:.0f} Hz {_db(g)}" for f, g in modes)
-    deepest = min(g for _, g in modes)
-    return f"{len(modes)} room modes, {modes[0][0]:.0f}\u2013{modes[-1][0]:.0f} Hz, up to {_db(deepest)}"
+        return "modes " + ", ".join(f"{f:.0f}" for f, _ in modes) + " Hz"
+    return f"{len(modes)} modes {modes[0][0]:.0f}\u2013{modes[-1][0]:.0f} Hz"
 
 
 def build(source, decoded, renderer_name, processing=()):
