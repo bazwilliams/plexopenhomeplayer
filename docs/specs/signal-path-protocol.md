@@ -99,6 +99,42 @@ direction worth taking. The next step is to watch a genuine remote Plexamp 5 pla
 (Caldera headless beta on a Raspberry Pi) being opened in Plexamp, to see how Plexamp
 reaches its signal path.
 
+## Confirmed: Caldera Music (Plexamp 5 headless) carries it in the timeline (2026-12-21)
+
+Caldera Music 1.2.0-beta.38, run in WSL2 (mirrored networking, ALSA to WSLg PulseAudio),
+advertises in `/resources`:
+
+```
+product="Caldera Music" deviceClass="speaker" platform="Linux"
+protocolCapabilities="timeline,playback,playqueues,playqueues-creation,mesh"
+```
+
+Plexamp on iOS shows it with a speaker icon. While it played, the iPhone sent only
+`/resources`, timeline polls, `playMedia` and `setSinkVolume` (with a `sink=` mesh UUID):
+it never requested `/player/signalPath`. The path reaches Plexamp as a **`signalPath`
+attribute on the music `<Timeline>`**, holding the same JSON (XML-escaped) that
+`/player/signalPath` returns. The timeline also carries a `queueState` JSON attribute and
+`controllable` adds `shuffle,dj,autoplay,queueState`.
+
+Caldera's path, playing a 44.1 kHz / 16-bit FLAC with leveling on:
+
+| # | type | label | detail | grade |
+| --- | --- | --- | --- | --- |
+| 0 | source | FLAC | 940 kbps (`kbps`, `lossless: true`, `service: "zorin"`) | lossless |
+| 1 | formatConversion | Format Conversion | | lossless |
+| 2 | processing | Volume Leveling | -7.4 dB (`gainDb`) | enhanced |
+| 3 | mixer | Mixer | 64-bit float | lossless |
+| 4 | processing | Volume | | highQuality |
+| 5 | processing | Limiter | -1 dB ceiling | enhanced |
+| 6 | output | ALSA | System Default (50.0 ms) | lossless |
+
+Top level: `"bitPerfect": false, "grade": "highQuality", "gradeCause": {"volume": 0.2}`.
+So `gradeCause` names either a stage index (`{"stage": 2}` on iOS) or a cause such as
+software volume below 100%. Grades seen so far: `lossless`, `enhanced`, `highQuality`.
+
+Caldera also runs a "Snapjack" mesh (UDP multicast 224.0.0.234:44201, plus Sendspin on
+TCP 9998) and lists the Linns as UPnP AV speakers it can cast to.
+
 ## Open questions
 
 - Does Plexamp ask a third-party Companion player for `/player/signalPath` at all, or
@@ -109,5 +145,6 @@ reaches its signal path.
 
 ## Next step
 
-Serve `/player/signalPath` from Plex Openhome Player with a fixed path (phase 2), then
-change one thing at a time in what the players advertise until Plexamp asks for it.
+Add a `signalPath` attribute to the Linns' music timeline (fixed at first), then see
+whether Plexamp shows it as is, or only with `deviceClass="speaker"` and/or the `mesh`
+capability.
