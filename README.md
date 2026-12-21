@@ -27,10 +27,38 @@ and the window follows. Changes made in the player's own app are undone at the
 next window update.
 
 Everything a player reports arrives as OpenHome events (playlist, time, track
-info and volume), so players are never polled.
+info and volume, and a Linn's filter settings), so players are never polled.
 
 If the app restarts, each player carries on playing, and its queue is picked up
 again from `sessions.json` in the config folder.
+
+## Signal path
+
+Plexamp 5 shows each player's signal path: the quality badge on the now playing
+screen, and the stages behind it when you tap it. Plex Openhome Player fills it in
+for every player, and it updates as you listen:
+
+- **Source:** the file Plex has for the track (codec, bitrate, sample rate, bit
+  depth and channels). Players are always given the original file, never a
+  transcode.
+- **Custom filters** and **Space Optimisation**, on Linn players that have them:
+  the bass and treble shelves and roll-on set in the Linn app, and the room and
+  algorithm version of the Space Optimisation. Switch either on or off and the
+  path changes within a second or two.
+- **The player:** what it says it is decoding, with its sample rate and bit depth.
+
+Lossless sources the player decodes as they are show as Lossless, or as Enhanced
+with Custom filters or Space Optimisation. If a player reports decoding something
+other than the file (another sample rate or bit depth) the path drops to High
+Quality and points at the player. Lossy files show as High Quality from 192 kbps,
+and as Low Quality below that.
+
+What a player does after decoding is not visible to it, so the path is never
+shown as bit-perfect, and a Linn's volume is not included. The name and date the
+Linn app shows for a Space Optimisation are kept in the Linn account, not on the
+player, so the room and algorithm version are shown instead.
+
+Older Plex apps ignore the signal path. Set `SIGNAL_PATH=false` to leave it out.
 
 ## Running it
 
@@ -130,6 +158,7 @@ Settings are environment variables. Usually only `HOST_IP` is needed.
 | `FORCE_HTTP` | Give players plain `http://` links to the Plex server instead of `https://….plex.direct`, for players that can't fetch https. The token is then sent unencrypted on your LAN | `false` |
 | `PLEX_LAN_ADDRESS` | The Plex server's IPv4 LAN address, to use instead of looking it up (see below). Also used with `FORCE_HTTP` | looked up on plex.tv |
 | `CONFIG_PATH` | Where links (`data.json`) and sessions (`sessions.json`) are stored | `/config` in Docker |
+| `SIGNAL_PATH` | Report each player's [signal path](#signal-path) to Plexamp | `true` |
 
 **IPv6:** a controller on IPv6 (Plexamp on a phone, for example) names the Plex
 server by its IPv6 address, which many OpenHome players, Linn included, can't
@@ -146,7 +175,9 @@ is found.
 ## Players
 
 Developed and tested with Linn streamers. Other players with the OpenHome
-Product, Playlist, Time, Info and Volume services should work.
+Product, Playlist, Time, Info and Volume services should work. Linn's Exakt2
+service, where a player has it, adds Custom filters and Space Optimisation to the
+signal path.
 
 Two things about Linn players shaped the design:
 

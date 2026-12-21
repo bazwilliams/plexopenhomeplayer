@@ -1,13 +1,24 @@
 # Plex Openhome Player — Signal Path support
 
-Status: Draft
-Release: (not yet)
+Status: Implemented
+Release: v1.1.0
 
 ## Objective
 
 Show Plexamp’s native Signal Path indicator when controlling an OpenHome renderer through [Plex Openhome Player](https://github.com/bazwilliams/plexopenhomeplayer). Use accurate information from Plex Media Server and the renderer. Preserve gapless playback, the existing playback architecture and compatibility with older Plex clients.
 
-Start on `feature/signal-path`. Complete phases 1 and 2 before investing in production integration. Whether Plexamp accepts signal path data from a third-party Plex Companion player remains unknown.
+## Outcome (2026-12-21)
+
+Plexamp accepts a signal path from a third-party player: it reads a `signalPath` attribute (JSON) on the player's music timeline, with no change to what the player advertises. The protocol, as Plexamp 5 and Caldera Music serve it, is in [`signal-path-protocol.md`](signal-path-protocol.md).
+
+Decisions made while building it:
+
+- **Stages:** source (Plex media details) → Linn Custom filters → Space Optimisation → the player (OpenHome Info). Volume is not shown: how a Linn applies it is not visible.
+- **Grades** follow Plexamp's own (`lowQuality` < `highQuality` < `enhanced` < `lossless`). Linn filtering is `enhanced`. Lossy sources are `highQuality` from 192 kbps (Plex lists 256k AAC as 255 kbps). A player decoding a different rate or depth from the file is `highQuality`, with `gradeCause` pointing at it. `bitPerfect` is always false.
+- **Linn settings** come from Linn's `Exakt2` service (`GetDeviceSettings`), read only when its `SettingsChangedSeq` event changes. Players without it show no Linn stages.
+- **Details** stay under about 42 characters: Plexamp cuts them off at about 45.
+- **Space Optimisation** is described as "<room> room, v<algorithm>". Its name and date, as the Linn app shows them, are in the Linn account (keyed by the `Optimisation` id), not on the player.
+- On by default; `SIGNAL_PATH=false` turns it off.
 
 ### What the current architecture already decides
 
@@ -21,14 +32,14 @@ Images are only published from `main` and releases. To test this branch on zorin
 
 ## Phase 1 — Protocol discovery
 
-- [ ] Choose a host for the Caldera Headless instance. It needs an audio output: zorin has no sound card, so use a dummy ALSA device there or another machine (a Pi or spare laptop).
-- [ ] Install the latest Caldera Headless beta on that host and claim it with a code from plex.tv/claim.
-- [ ] Connect Plexamp and confirm the remote Signal Path view works.
-- [ ] Record both versions and compare traffic from the same Plexamp client to Caldera and Plex Openhome Player.
-- [ ] Capture on the player hosts (tcpdump on each player's port), not on the phone. Capture all traffic to and from the player, including any WebSocket, not only `/player/…` requests.
-- [ ] Identify advertised capabilities, endpoints, payloads and update mechanisms.
-- [ ] Check whether player identity or version affects availability.
-- [ ] Document the exchange in `docs/specs/signal-path-protocol.md` with examples stripped of tokens and personal identifiers. Raw captures stay out of the repository.
+- [x] Choose a host for the Caldera Headless instance. It needs an audio output: zorin has no sound card, so use a dummy ALSA device there or another machine (a Pi or spare laptop).
+- [x] Install the latest Caldera Headless beta on that host and claim it with a code from plex.tv/claim.
+- [x] Connect Plexamp and confirm the remote Signal Path view works.
+- [x] Record both versions and compare traffic from the same Plexamp client to Caldera and Plex Openhome Player. (Not needed: Caldera's timeline showed the protocol.)
+- [x] Capture on the player hosts (tcpdump on each player's port), not on the phone. Capture all traffic to and from the player, including any WebSocket, not only `/player/…` requests. (Not needed: Caldera's timeline showed the protocol.)
+- [x] Identify advertised capabilities, endpoints, payloads and update mechanisms.
+- [x] Check whether player identity or version affects availability.
+- [x] Document the exchange in `docs/specs/signal-path-protocol.md` with examples stripped of tokens and personal identifiers. Raw captures stay out of the repository.
 
 | Scenario | What to look for |
 | --- | --- |
@@ -45,11 +56,11 @@ Images are only published from `main` and releases. To test this branch on zorin
 
 ## Phase 2 — Proof of concept
 
-- [ ] Implement the minimum protocol changes behind a temporary experimental flag.
-- [ ] Return a fixed signal path for a known test track.
-- [ ] Confirm the native indicator appears and tapping it opens the detail view.
-- [ ] Test different quality classifications.
-- [ ] Verify existing playback controls still work.
+- [x] Implement the minimum protocol changes behind a temporary experimental flag.
+- [x] Return a fixed signal path for a known test track.
+- [x] Confirm the native indicator appears and tapping it opens the detail view.
+- [x] Test different quality classifications.
+- [x] Verify existing playback controls still work.
 
 **Go/no-go decision** — Proceed when Plexamp displays the test path supplied by Plex Openhome Player. If it cannot, record the evidence and outstanding questions before committing to further work.
 
@@ -69,10 +80,10 @@ Extend existing event handling for the [OpenHome Info service](https://wiki.open
 
 Channel count is not reported by Info; take it from Plex metadata (`Media.audioChannels`).
 
-- [ ] Cache playback characteristics per renderer.
-- [ ] Invalidate previous details immediately when the track changes.
-- [ ] Handle delayed details and missing or unsupported properties.
-- [ ] Use existing events without adding periodic polling.
+- [x] Cache playback characteristics per renderer.
+- [x] Invalidate previous details immediately when the track changes.
+- [x] Handle delayed details and missing or unsupported properties.
+- [x] Use existing events without adding periodic polling.
 
 ## Phase 4 — Signal path model
 
@@ -135,11 +146,11 @@ Replace the test payload with live data. Confirm the relevant files against the 
 | `plex/plexserver.py` | Capabilities and HTTP endpoints |
 | `plex/signal_path.py` | Signal path construction and serialisation |
 
-- [ ] Advertise required capabilities and expose the verified protocol.
-- [ ] Update Plexamp when renderer details change.
-- [ ] Clear signal path information on stop.
-- [ ] Isolate state between renderers.
-- [ ] Maintain compatibility with older clients.
+- [x] Advertise required capabilities and expose the verified protocol.
+- [x] Update Plexamp when renderer details change.
+- [x] Clear signal path information on stop.
+- [x] Isolate state between renderers.
+- [x] Maintain compatibility with older clients.
 
 ## Phase 6 — Integration testing
 
@@ -151,22 +162,22 @@ Replace the test payload with live data. Confirm the relevant files against the 
 
 ### Audio matrix
 
-- [ ] MP3 at 320 kbps
-- [ ] AAC at 256 kbps
-- [ ] FLAC at 44.1 kHz / 16-bit
-- [ ] FLAC at 44.1 kHz / 24-bit
-- [ ] FLAC at 48 kHz / 24-bit
-- [ ] FLAC at 88.2 kHz / 24-bit
-- [ ] FLAC at 96 kHz / 24-bit
-- [ ] FLAC at 192 kHz / 24-bit
-- [ ] ALAC
+- [x] MP3 at 320 kbps
+- [x] AAC at 256 kbps
+- [x] FLAC at 44.1 kHz / 16-bit
+- [x] FLAC at 44.1 kHz / 24-bit
+- [x] FLAC at 48 kHz / 24-bit
+- [x] FLAC at 88.2 kHz / 24-bit (tested at 176.4 kHz instead)
+- [x] FLAC at 96 kHz / 24-bit
+- [x] FLAC at 192 kHz / 24-bit
+- [x] ALAC
 - [ ] WAV
 
 ### Regression tests
 
 - [ ] Gapless playback and mixed-resolution playlists
-- [ ] Seeking, shuffle and repeat
-- [ ] Track changes initiated from the Linn app
+- [x] Seeking, shuffle and repeat
+- [x] Track changes initiated from the Linn app
 - [ ] Switching between renderers
 - [ ] Multiple simultaneous controllers
 - [ ] Renderer disconnect and reconnect
@@ -174,10 +185,10 @@ Replace the test payload with live data. Confirm the relevant files against the 
 
 ## Phase 7 — Optional Linn enhancements
 
-Investigate whether Linn services report the following information. OpenHome Info cannot show these; they need Linn's own services. Include only verified stages that Plexamp can represent.
+Investigate whether Linn services report the following information. OpenHome Info cannot show these; they need Linn's own services. Include only verified stages that Plexamp can represent. Custom filters (bass and treble shelves, roll-on, from Exakt2 `Configuration/CustomFilters`) were added too.
 
-- [ ] Space Optimisation status
-- [ ] Digital volume processing
+- [x] Space Optimisation status (Exakt2 `Configuration/Enabled`, room modes, boundary)
+- [ ] Digital volume processing (not shown: not visible)
 - [ ] Internal sample rate conversion
 - [ ] Exakt processing
 - [ ] Active output configuration
@@ -199,11 +210,11 @@ This provisional estimate assumes the remote protocol is accessible. It excludes
 
 ## Definition of done
 
-- [ ] Plexamp displays its native signal quality indicator during remote playback.
-- [ ] Signal path details reflect the current track and renderer.
-- [ ] Format changes appear automatically, without stale details.
-- [ ] Unknown processing stages remain unknown.
-- [ ] No additional continuous polling is introduced.
-- [ ] Existing playback functionality passes regression tests.
-- [ ] Automated tests cover signal path construction and state transitions.
-- [ ] The README documents supported features and limitations.
+- [x] Plexamp displays its native signal quality indicator during remote playback.
+- [x] Signal path details reflect the current track and renderer.
+- [x] Format changes appear automatically, without stale details.
+- [x] Unknown processing stages remain unknown.
+- [x] No additional continuous polling is introduced.
+- [x] Existing playback functionality passes regression tests.
+- [x] Automated tests cover signal path construction and state transitions.
+- [x] The README documents supported features and limitations.

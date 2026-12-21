@@ -147,11 +147,42 @@ OpenHome, 44.1 kHz / Stereo". No disguise, device class or mesh support is neede
 Note: the timeline is a template formatted again per controller (`commandID`), so the
 attribute's braces are written as `&#123;` / `&#125;`.
 
+## Grades and causes (from the Caldera Music binary)
+
+Grades, worst first: `lowQuality`, `highQuality`, `enhanced`, `lossless`; the path's
+`grade` is its worst stage's. `bitPerfect` is a separate flag. `gradeCause` names one
+of `stage` (an index), `volume`, `resampled`, `downmixed` or `closeness`. Stage types
+seen: `source`, `decoder`, `formatConversion`, `resampler`, `processing`, `mixer`,
+`output`. Plexamp shows each stage's `label` and `detail` (cut off at about 45
+characters) and its `out` format; the output's bit depth only appears if its `out`
+has `bits`.
+
+## Linn processing (Exakt2)
+
+Linn players (Akurate DSM, Sneaky DSM, Sneaky Music DS here) have
+`urn:linn-co-uk:service:Exakt2:4`. Its evented `SettingsChangedSeq` changes when the
+filters change; `GetDeviceSettings(DeviceId=linn.co.uk/internal)` returns XML with:
+
+- `eq/Optimisation` (`version`, `algorithm`, `id`): Space Optimisation's room modes
+  (`RoomModeOptimisations//FilterBell`: `FrequencyHz`, `Q`, `GainDb`) and boundary
+  correction (`SpeakerOptimisations//BoundaryOptimisation/Filter`).
+- `eq/Configuration`: `Enabled` (Space Optimisation on or off) and `CustomFilters`,
+  the Linn app's Custom filters: `BassShelf` and `TrebleShelf` (`F` Hz, `K` dB) and
+  `SecondOrderRollOn` (`F` Hz), each with an optional `Channel` (`FL`, `FR`, `FL:FR`).
+- `eq/design/channel/sos`: the filters loaded in the DSP, 26 slots a channel, unused
+  ones `type` 0. Shelves are types 10 and 11, the roll-on type 2, bells type 6.
+- `eq/info/date`: when the DSP's filters were last rebuilt (any change), not when the
+  optimisation was made.
+
+Turning Space Optimisation off sets `Enabled` to false and unloads its filters; the
+Custom filters stay loaded. The name, date and level the Linn app shows for an
+optimisation come from the Linn account, keyed by the `Optimisation` `id`.
+
 ## Open questions
 
 - Does Plexamp ask a third-party Companion player for `/player/signalPath` at all, or
   only players it recognises as Plexamp (by product name, or through the mesh)?
-- The full set of grades and stage types (lossy sources, bit-perfect outputs).
+- How Plexamp's own players grade lossy sources (the 192 kbps line here is a guess).
 - What a player must advertise (in GDM, `/resources` or Companion capabilities) for
   Plexamp to try.
 
