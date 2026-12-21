@@ -135,6 +135,18 @@ software volume below 100%. Grades seen so far: `lossless`, `enhanced`, `highQua
 Caldera also runs a "Snapjack" mesh (UDP multicast 224.0.0.234:44201, plus Sendspin on
 TCP 9998) and lists the Linns as UPnP AV speakers it can cast to.
 
+## Confirmed: Plexamp shows a Linn's signal path from the timeline alone (2026-12-21)
+
+With `SIGNAL_PATH_EXPERIMENTAL` on and nothing changed in what the players advertise
+(`product="Plex Openhome Player"`, `deviceClass="stb"`, no `mesh`), the fixed path in the
+HiFi's music timeline appeared in Plexamp 5 on iOS as a quality label. Its detail view
+showed "Source: FLAC, test path, 44.1 kHz / 16-bit int / Stereo" and "Output: Linn HiFi,
+OpenHome, 44.1 kHz / Stereo". No disguise, device class or mesh support is needed, and
+`/player/signalPath` is not used by Plexamp for this.
+
+Note: the timeline is a template formatted again per controller (`commandID`), so the
+attribute's braces are written as `&#123;` / `&#125;`.
+
 ## Open questions
 
 - Does Plexamp ask a third-party Companion player for `/player/signalPath` at all, or
@@ -145,6 +157,7 @@ TCP 9998) and lists the Linns as UPnP AV speakers it can cast to.
 
 ## Next step
 
-Add a `signalPath` attribute to the Linns' music timeline (fixed at first), then see
-whether Plexamp shows it as is, or only with `deviceClass="speaker"` and/or the `mesh`
-capability.
+Build the real path: the source stage from the Plex track's media (codec, bitrate, sample
+rate, bit depth, channels), and the output stage from what the Linn reports through its
+OpenHome Info service, with grades worked out from the two (phase 2 of the spec). Drop
+the `ADVERTISE` experiment.
