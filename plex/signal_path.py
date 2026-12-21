@@ -23,8 +23,9 @@ GRADES = ("lowQuality", "highQuality", "enhanced", "lossless")
 LOSSLESS_CODECS = {"flac", "alac", "wav", "aiff", "aif", "pcm", "ape", "wavpack", "wv", "dsd", "dsf", "dff"}
 
 # Lossy sources at or above this bitrate are graded highQuality, below it
-# lowQuality. Not yet checked against Plexamp's own players.
-HIGH_QUALITY_KBPS = 256
+# lowQuality. Plex lists 256k AAC as 255 kbps, so the line sits lower.
+# Not yet checked against Plexamp's own players.
+HIGH_QUALITY_KBPS = 192
 
 CODEC_LABELS = {"aac": "AAC", "alac": "ALAC", "mp3": "MP3", "flac": "FLAC", "vorbis": "Ogg Vorbis",
                 "opus": "Opus", "wav": "WAV", "aiff": "AIFF", "wma": "WMA", "ape": "APE"}
