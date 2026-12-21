@@ -24,7 +24,13 @@ def fixed_signal_path(device):
 
 
 def timeline_attribute(device):
-    """` signalPath="…"` for the music timeline, or "" when switched off."""
+    """` signalPath="…"` for the music timeline, or "" when switched off.
+
+    Braces are written as character references: the timeline is a template
+    that is formatted again later (for each controller's commandID), and raw
+    braces would be taken as placeholders. XML readers decode them back.
+    """
     if not settings.signal_path_experimental:
         return ""
-    return f" signalPath={quoteattr(json.dumps(fixed_signal_path(device), separators=(',', ':')))}"
+    value = quoteattr(json.dumps(fixed_signal_path(device), separators=(',', ':')))
+    return " signalPath=" + value.replace("{", "&#123;").replace("}", "&#125;")

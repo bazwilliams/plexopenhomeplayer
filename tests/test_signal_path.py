@@ -97,7 +97,10 @@ class TimelineAttributeTest(unittest.TestCase):
         from plex.subscribe import TIMELINE_PLAYING
         settings.signal_path_experimental = True
         xml = TIMELINE_PLAYING.format(parameters='state="playing" time="0"',
-                                      signal_path=timeline_attribute(FakeDevice()), command_id="1")
+                                      signal_path=timeline_attribute(FakeDevice()),
+                                      command_id="{command_id}")
+        # As the subscription code does, for each controller.
+        xml = xml.format(command_id="7")
         music = ET.fromstring(xml.strip()).find("Timeline[@type='music']")
         self.assertEqual(json.loads(music.get("signalPath")), fixed_signal_path(FakeDevice()))
 
