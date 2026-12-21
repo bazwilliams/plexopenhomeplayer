@@ -176,9 +176,21 @@ class SubscribeManager(object):
             return stopped_timeline(adapter)
         state['itemType'] = 'music'
         xml = TIMELINE_PLAYING.format(parameters=" ".join([f'{k}="{v}"' for k, v in state.items()]),
-                                      signal_path=timeline_attribute(device),
+                                      signal_path=timeline_attribute(await self.signal_path(adapter)),
                                       command_id="{command_id}")
         return xml
+
+    @staticmethod
+    async def signal_path(adapter):
+        """The player's signal path, or None. Never lets a fault in it break
+        the timeline, which controllers need to see the player at all."""
+        if not settings.signal_path:
+            return None
+        try:
+            return await adapter.signal_path()
+        except Exception as e:
+            print(f"{adapter.device.name}: no signal path: {brief_error(e)}")
+            return None
 
     async def notify_device(self, device):
         subs = self.subscribers.get(device.uuid, [])

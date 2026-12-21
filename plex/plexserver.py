@@ -10,7 +10,7 @@ import asyncio
 import json
 from plex.adapters import adapter_by_device
 from plex.gdm import PlexGDM
-from plex.signal_path import fixed_signal_path
+from plex.signal_path import empty as empty_signal_path
 from fastapi.templating import Jinja2Templates
 from plex import pin_login
 from datetime import datetime, timedelta
@@ -459,7 +459,7 @@ async def timeline_poll(request: Request,
     adapter = await ready_adapter(device)
     if wait == 1:
         await adapter.wait_for_event(settings.plex_notify_interval * 20, interesting_fields=[
-            'state', 'volume', 'current_uri', 'elapsed_jump'])
+            'state', 'volume', 'current_uri', 'elapsed_jump', 'signal_path'])
     msg = await sub_man.msg_for_device(device)
     while msg is None:
         print(f"waiting for msg {target_uuid}")
@@ -503,27 +503,28 @@ async def resources(request: Request, target_uuid: str = Header(None, alias="x-p
     if device is None:
         raise HTTPException(404, f"no device {target_uuid}")
     res = "<MediaContainer>"
-    adv = settings.advertised
     res += f'<Player title="{device.name}" protocol="plex" protocolVersion="1" ' \
-           f'protocolCapabilities="{adv("protocolCapabilities", "timeline,playback,playqueues")}" ' \
-           f'machineIdentifier="{device.uuid}" product="{adv("product", device.model)}" ' \
-           f'platform="{adv("platform", settings.platform)}" ' \
+           f'protocolCapabilities="timeline,playback,playqueues" ' \
+           f'machineIdentifier="{device.uuid}" product="{device.model}" ' \
+           f'platform="{settings.platform}" ' \
            f'platformVersion="{settings.platform_version}" ' \
-           f'version="{adv("version", settings.version)}" deviceClass="{adv("deviceClass", "stb")}"/>'
+           f'version="{settings.version}" deviceClass="stb"/>'
     res += "</MediaContainer>"
     return await build_response(res, device=device)
 
 
 @s.get("/player/signalPath")
-async def signal_path(request: Request, target_uuid: str = Header(None, alias="x-plex-target-client-identifier")):
-    """Experimental: a fixed signal path, to find out whether Plexamp 5 asks
-    this player for one and shows it."""
-    who = f"{request.headers.get('x-plex-product')} {request.headers.get('x-plex-version')}"
-    print(f"signal path asked for {target_uuid} by {who}")
+async def signal_path(target_uuid: str = Header(None, alias="x-plex-target-client-identifier")):
+    """The player's signal path, as Plexamp's own players answer it. Plexamp
+    reads it from the timeline instead; this is for anything that asks."""
     device = await get_device_by_uuid(target_uuid)
-    if not settings.signal_path_experimental or device is None:
-        raise HTTPException(404, "no signal path")
-    return Response(json.dumps(fixed_signal_path(device)), media_type="application/json",
+    if device is None:
+        raise HTTPException(404, f"no device {target_uuid}")
+    adapter = adapter_by_device(device)
+    path = None
+    if adapter.plex_state in ("playing", "paused"):
+        path = await sub_man.signal_path(adapter)
+    return Response(json.dumps(path or empty_signal_path()), media_type="application/json",
                     headers=plex_server_response_headers(device))
 
 

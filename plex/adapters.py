@@ -9,7 +9,7 @@ from dotmap import DotMap
 from starlette.datastructures import QueryParams
 
 from openhome.device import OpenHomeError, decode_id_array
-from plex import server_address
+from plex import server_address, signal_path
 from plex.play_queue import PlayQueue, UNLIMITED
 from utils import g, pms_header, clamp_elapsed, brief_error
 from settings import settings
@@ -290,6 +290,10 @@ class PlexLinnAdapter(object):
         # being told to, while that may yet turn out to be a source switch.
         self._unexpected_stop = None
         self._stop_requested_at = 0
+        # What the player's Info service last said it is decoding, with the
+        # Uri it said it for, so details from the previous track are not
+        # reported against the next one.
+        self._decoding = {}
         device.listeners.append(self.on_event)
 
     # --- events from the player -------------------------------------------------
@@ -333,6 +337,9 @@ class PlexLinnAdapter(object):
                     s.track_id = new_id
                     changed.add("current_uri")
                     asyncio.create_task(self._on_track_changed(new_id))
+        elif service == "Info":
+            if self._on_info(props):
+                changed.add("signal_path")
         elif service == "Goodbye":
             if self._gone_away():
                 changed.add("state")
@@ -378,6 +385,39 @@ class PlexLinnAdapter(object):
             self._settle_loading()
         if changed:
             self._wake(changed)
+
+    INFO_DETAILS = ("CodecName", "SampleRate", "BitDepth", "Lossless")
+
+    def _on_info(self, props):
+        """Keep what the player says it is decoding. A new Uri starts afresh:
+        its details arrive with it or in a later event."""
+        before = dict(self._decoding)
+        if "Uri" in props and props["Uri"] != self._decoding.get("Uri"):
+            self._decoding = {"Uri": props["Uri"]}
+        for key in self.INFO_DETAILS:
+            if key in props:
+                self._decoding[key] = props[key]
+        return self._decoding != before
+
+    def _decoding_for(self, track):
+        """The Info details, if they are for this track's file."""
+        uri = self._decoding.get("Uri") or ""
+        try:
+            part = track.Media[0].Part[0].key
+        except (IndexError, KeyError, AttributeError, TypeError):
+            return None
+        if not part or str(part) not in uri:
+            return None
+        return self._decoding
+
+    async def signal_path(self):
+        """The current track's signal path for Plexamp, or None."""
+        if self.queue is None:
+            return None
+        track = await self.queue.selected_track()
+        return signal_path.build(signal_path.source_format(track),
+                                 signal_path.decoded_format(self._decoding_for(track)),
+                                 self.device.name)
 
     def _gone_away(self):
         """The player said goodbye, as a Linn does when it loses power. If it

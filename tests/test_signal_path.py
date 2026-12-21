@@ -1,108 +1,150 @@
 import asyncio
 import json
 import unittest
-from unittest import mock
+import xml.etree.ElementTree as ET
 
-from fastapi import HTTPException
+from dotmap import DotMap
 
-import plex.plexserver as ps
-from plex.gdm import PlexGDM
-from settings import settings
-from utils import pms_header
-
-
-class FakeDevice:
-    uuid = "4c494e4e-0000-0000-0000-00000000013f"
-    name = "Linn Den Desk"
-    model = "Plex Openhome Player"
+import plex.signal_path as sp
+from plex.subscribe import TIMELINE_PLAYING
+from tests.test_openhome import FakeQueue, adapter, event
 
 
-class FakeRequest:
-    def __init__(self):
-        self.headers = {"x-plex-product": "Plexamp", "x-plex-version": "5.0.0"}
-        self.client = mock.Mock(host="192.168.1.194")
+def flac_track(i=1, rate=44100, bits=16, codec="flac", kbps=792):
+    stream = {"streamType": 2, "codec": codec, "channels": 2, "bitrate": kbps}
+    if rate:
+        stream["samplingRate"] = rate
+    if bits:
+        stream["bitDepth"] = bits
+    # As the app gets it: a DotMap made from Plex's JSON.
+    return DotMap({"playQueueItemID": 1000 + i, "key": f"/library/metadata/{i}", "ratingKey": str(i),
+                   "title": f"T{i}", "duration": 200000,
+                   "Media": [{"audioCodec": codec, "bitrate": kbps, "audioChannels": 2,
+                              "Part": [{"key": f"/library/parts/{i}/file.{codec}", "Stream": [stream]}]}]})
 
 
-class AdvertisedTest(unittest.TestCase):
-    def tearDown(self):
-        settings.advertise = ""
-
-    def test_defaults_when_not_set(self):
-        settings.advertise = ""
-        self.assertEqual(settings.advertised("product", "Plex Openhome Player"), "Plex Openhome Player")
-
-    def test_overrides_named_values_only(self):
-        settings.advertise = "product=Plexamp; version=5.0.0 ;deviceClass="
-        self.assertEqual(settings.advertised("product", "x"), "Plexamp")
-        self.assertEqual(settings.advertised("version", "1"), "5.0.0")
-        self.assertEqual(settings.advertised("deviceClass", "stb"), "stb")
-        self.assertEqual(settings.advertised("platform", "Linux"), "Linux")
-
-    def test_everywhere_a_player_describes_itself(self):
-        settings.advertise = "product=Plexamp;version=5.0.0;deviceClass=pc;protocolCapabilities=timeline,playback"
-        device = FakeDevice()
-        self.assertEqual(pms_header(device)["X-Plex-Product"], "Plexamp")
-        gdm = PlexGDM.__new__(PlexGDM)
-        gdm.device, gdm.server_port = device, 32489
-        data = gdm.client_data
-        for line in ("Product: Plexamp", "Version: 5.0.0", "Device-Class: pc",
-                     "Protocol-Capabilities: timeline,playback"):
-            self.assertIn(line, data)
-        with mock.patch.object(ps, "get_device_by_uuid", mock.AsyncMock(return_value=device)), \
-                mock.patch.object(ps, "guess_host_ip"):
-            res = asyncio.run(ps.resources(FakeRequest(), target_uuid=device.uuid))
-        body = res.body.decode()
-        for attr in ('product="Plexamp"', 'version="5.0.0"', 'deviceClass="pc"',
-                     'protocolCapabilities="timeline,playback"'):
-            self.assertIn(attr, body)
+def info(codec="FLAC", rate=44100, bits=16, lossless=1):
+    return {"CodecName": codec, "SampleRate": str(rate), "BitDepth": str(bits), "Lossless": str(lossless)}
 
 
-class SignalPathEndpointTest(unittest.TestCase):
-    def tearDown(self):
-        settings.signal_path_experimental = False
+class SourceFormatTest(unittest.TestCase):
+    def test_reads_the_stream_details(self):
+        f = sp.source_format(flac_track(rate=96000, bits=24, kbps=2900))
+        self.assertEqual((f.codec, f.rate, f.bits, f.channels, f.kbps, f.lossless),
+                         ("flac", 96000, 24, 2, 2900, True))
 
-    def call(self):
-        with mock.patch.object(ps, "get_device_by_uuid", mock.AsyncMock(return_value=FakeDevice())):
-            return asyncio.run(ps.signal_path(FakeRequest(), target_uuid=FakeDevice.uuid))
+    def test_lossy_without_bit_depth(self):
+        f = sp.source_format(flac_track(codec="mp3", bits=None, kbps=320))
+        self.assertEqual((f.codec, f.bits, f.lossless), ("mp3", None, False))
 
-    def test_not_served_unless_switched_on(self):
-        settings.signal_path_experimental = False
-        with self.assertRaises(HTTPException) as e:
-            self.call()
-        self.assertEqual(e.exception.status_code, 404)
+    def test_no_media(self):
+        self.assertIsNone(sp.source_format(DotMap(Media=[])))
 
-    def test_serves_a_path_in_plexamps_format(self):
-        settings.signal_path_experimental = True
-        body = json.loads(self.call().body)
-        self.assertEqual(body["version"], 1)
-        self.assertEqual(body["grade"], "lossless")
-        self.assertEqual([s["type"] for s in body["stages"]], ["source", "output"])
-        self.assertEqual(body["stages"][-1]["label"], "Linn Den Desk")
-        self.assertNotIn("bits", body["stages"][-1]["out"])
 
+class BuildTest(unittest.TestCase):
+    def build(self, track, details=None):
+        return sp.build(sp.source_format(track), sp.decoded_format(details), "Linn HiFi")
+
+    def test_lossless_and_decoded_as_is(self):
+        path = self.build(flac_track(), info())
+        self.assertEqual(path["grade"], "lossless")
+        self.assertFalse(path["bitPerfect"])
+        self.assertNotIn("gradeCause", path)
+        source, output = path["stages"]
+        self.assertEqual(source["label"], "FLAC")
+        self.assertEqual(source["detail"], "792 kbps")
+        self.assertEqual(source["out"], {"rate": 44100, "channels": 2, "bits": 16, "encoding": "int16"})
+        self.assertEqual(output["label"], "Linn HiFi")
+        self.assertEqual(output["detail"], "OpenHome, decoding FLAC")
+        self.assertEqual(output["in"], source["out"])
+        self.assertEqual(output["out"], {"rate": 44100, "channels": 2})
+
+    def test_hi_res(self):
+        path = self.build(flac_track(rate=192000, bits=24), info(rate=192000, bits=24))
+        self.assertEqual(path["grade"], "lossless")
+        self.assertEqual(path["stages"][1]["in"]["encoding"], "int24")
+
+    def test_player_decoding_something_else_is_marked_down(self):
+        path = self.build(flac_track(rate=96000, bits=24), info(rate=48000, bits=24))
+        self.assertEqual(path["grade"], "highQuality")
+        self.assertEqual(path["gradeCause"], {"stage": 1})
+        self.assertEqual(path["stages"][1]["in"]["rate"], 48000)
+
+    def test_not_yet_reported(self):
+        path = self.build(flac_track())
+        self.assertEqual(path["grade"], "lossless")
+        self.assertEqual(path["stages"][1]["detail"], "OpenHome")
+        self.assertEqual(path["stages"][1]["in"]["rate"], 44100)
+
+    def test_lossy_sources(self):
+        high = self.build(flac_track(codec="mp3", bits=None, kbps=320), info("MP3", bits=24, lossless=0))
+        self.assertEqual(high["grade"], "highQuality")
+        self.assertEqual(high["gradeCause"], {"stage": 0})
+        self.assertEqual(high["stages"][0]["label"], "MP3")
+        self.assertNotIn("bits", high["stages"][0]["out"])
+        # A lossy decode at a different bit depth is not a mismatch.
+        self.assertEqual(high["stages"][1]["grade"], "highQuality")
+        low = self.build(flac_track(codec="aac", bits=None, kbps=128))
+        self.assertEqual(low["grade"], "lowQuality")
+
+    def test_no_source(self):
+        self.assertIsNone(sp.build(None, None, "Linn HiFi"))
 
 
 class TimelineAttributeTest(unittest.TestCase):
-    def tearDown(self):
-        settings.signal_path_experimental = False
-
-    def test_absent_when_switched_off(self):
-        from plex.signal_path import timeline_attribute
-        settings.signal_path_experimental = False
-        self.assertEqual(timeline_attribute(FakeDevice()), "")
+    def test_absent_without_a_path(self):
+        self.assertEqual(sp.timeline_attribute(None), "")
 
     def test_round_trips_through_the_timeline_xml(self):
-        import xml.etree.ElementTree as ET
-        from plex.signal_path import timeline_attribute, fixed_signal_path
-        from plex.subscribe import TIMELINE_PLAYING
-        settings.signal_path_experimental = True
+        path = sp.build(sp.source_format(flac_track()), None, 'Linn "Den" & <Desk>')
         xml = TIMELINE_PLAYING.format(parameters='state="playing" time="0"',
-                                      signal_path=timeline_attribute(FakeDevice()),
-                                      command_id="{command_id}")
+                                      signal_path=sp.timeline_attribute(path), command_id="{command_id}")
         # As the subscription code does, for each controller.
         xml = xml.format(command_id="7")
         music = ET.fromstring(xml.strip()).find("Timeline[@type='music']")
-        self.assertEqual(json.loads(music.get("signalPath")), fixed_signal_path(FakeDevice()))
+        self.assertEqual(json.loads(music.get("signalPath")), path)
+
+
+class AdapterTest(unittest.TestCase):
+    def setUp(self):
+        self.queue = FakeQueue()
+        self.queue.tracks = [flac_track(i) for i in range(5)]
+        self.a, _ = adapter(self.queue)
+
+    def path(self):
+        return asyncio.run(self.a.signal_path())
+
+    def uri(self, i):
+        return f"http://pms/library/parts/{i}/file.flac?X-Plex-Token=tok"
+
+    def test_uses_details_for_the_current_track(self):
+        event(self.a, "Info", Uri=self.uri(0), **info(rate=48000))
+        self.assertEqual(self.path()["stages"][1]["in"]["rate"], 48000)
+
+    def test_ignores_details_for_another_track(self):
+        event(self.a, "Info", Uri=self.uri(3), **info(rate=48000))
+        output = self.path()["stages"][1]
+        self.assertEqual(output["detail"], "OpenHome")
+        self.assertEqual(output["in"]["rate"], 44100)
+
+    def test_a_new_track_drops_the_previous_details(self):
+        event(self.a, "Info", Uri=self.uri(0), **info(rate=48000))
+        event(self.a, "Info", Uri=self.uri(0) + "&next")
+        self.assertEqual(self.a._decoding, {"Uri": self.uri(0) + "&next"})
+        event(self.a, "Info", SampleRate=44100)
+        self.assertEqual(self.a._decoding["SampleRate"], "44100")
+
+    def test_details_wake_controllers(self):
+        async def run():
+            waiting = asyncio.create_task(self.a.wait_for_event(1, interesting_fields=["signal_path"]))
+            await asyncio.sleep(0)
+            event(self.a, "Info", Uri=self.uri(0), **info())
+            await asyncio.wait_for(waiting, 0.5)
+        asyncio.run(run())
+
+    def test_no_queue(self):
+        self.a.queue = None
+        self.assertIsNone(self.path())
 
 
 if __name__ == "__main__":
