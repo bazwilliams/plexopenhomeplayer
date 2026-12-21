@@ -124,7 +124,7 @@ def _matches(source, decoded):
     return True
 
 
-def linn_stages(settings_xml):
+def linn_stages(settings_xml, room=None):
     """The processing stages in a Linn's Exakt2 device settings: its Custom
     filters (as the Linn app calls them) and its Space Optimisation, in the
     order its DSP applies them. Empty if there are none or they cannot be read."""
@@ -134,7 +134,7 @@ def linn_stages(settings_xml):
         root = ET.fromstring(settings_xml)
     except ET.ParseError:
         return []
-    return [s for s in (custom_filters(root), space_optimisation(root)) if s]
+    return [s for s in (custom_filters(root), space_optimisation(root, room)) if s]
 
 
 def _float(element, path):
@@ -187,8 +187,12 @@ def custom_filters(root):
     return {"type": "processing", "label": "Custom filters", "detail": _sentence(parts), "grade": "enhanced"}
 
 
-def space_optimisation(root):
-    """The Space Optimisation stage, or None if it is off or changes nothing."""
+def space_optimisation(root, room=None):
+    """The Space Optimisation stage, or None if it is off or changes nothing.
+
+    Described by the room it is for and its algorithm version, as the Linn app
+    shows it. The name and date the app also shows are kept in the owner's
+    Linn account, not on the player."""
     enabled = root.find(".//Configuration/Enabled")
     if enabled is None or (enabled.text or "").strip().lower() != "true":
         return None
@@ -196,11 +200,21 @@ def space_optimisation(root):
     boundary = [g for g in (_float(f, "GainDb") for f in root.findall(".//BoundaryOptimisation/Filter")) if g]
     if not modes and not boundary:
         return None
-    parts = [_modes_detail(modes)] if modes else []
-    if boundary:
-        parts.append(f"boundary {_db(min(boundary))}")
-    return {"type": "processing", "label": "Space Optimisation", "detail": _sentence(parts).replace(", b", "; b"),
-            "grade": "enhanced"}
+    algorithm = (root.find(".//Optimisation").get("algorithm") or "").strip() \
+        if root.find(".//Optimisation") is not None else ""
+    parts = []
+    if room:
+        parts.append(room if room.lower().endswith("room") else f"{room} room")
+    if algorithm:
+        parts.append(f"v{algorithm}")
+    if parts:
+        detail = ", ".join(parts)
+    else:
+        parts = [_modes_detail(modes)] if modes else []
+        if boundary:
+            parts.append(f"boundary {_db(min(boundary))}")
+        detail = _sentence(parts).replace(", b", "; b")
+    return {"type": "processing", "label": "Space Optimisation", "detail": detail, "grade": "enhanced"}
 
 
 def _room_modes(root):

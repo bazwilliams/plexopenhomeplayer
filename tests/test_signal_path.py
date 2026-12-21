@@ -150,7 +150,8 @@ class AdapterTest(unittest.TestCase):
         self.assertIsNone(self.path())
 
 
-def exakt_settings(enabled=True, room_filters=2, sos=2, modes=None, boundary=(-4.06, -3.291), custom=""):
+def exakt_settings(enabled=True, room_filters=2, sos=2, modes=None, boundary=(-4.06, -3.291), custom="",
+                   algorithm=""):
     modes = modes if modes is not None else [(58.349, -3.407), (70.313, -5.027)][:room_filters]
     bells = "".join(f"<FilterBell><FrequencyHz>{f}</FrequencyHz><Q>12</Q><GainDb>{g}</GainDb></FilterBell>"
                     for f, g in modes)
@@ -161,7 +162,7 @@ def exakt_settings(enabled=True, room_filters=2, sos=2, modes=None, boundary=(-4
         + "<sos><type>0</type><f1>1</f1></sos>" * 3
     return (f"<Settings><DeviceSettings><id>linn.co.uk/internal</id><info><eq>"
             f"<design><channel><index>1</index>{sos_xml}</channel></design>"
-            f"<Optimisation version=\"7\"><RoomModeOptimisations><RoomModeOpt><Channel>FrontLeft</Channel>"
+            f"<Optimisation version=\"7\"{f' algorithm=\"{algorithm}\"' if algorithm else ''}><RoomModeOptimisations><RoomModeOpt><Channel>FrontLeft</Channel>"
             f"<AdjustedFilters>{bells}</AdjustedFilters></RoomModeOpt></RoomModeOptimisations>"
             f"<SpeakerOptimisations>{bounds}</SpeakerOptimisations><CustomFilters /></Optimisation>"
             f"<Configuration version=\"2\"><Enabled>{'true' if enabled else 'false'}</Enabled>"
@@ -184,6 +185,14 @@ class LinnStagesTest(unittest.TestCase):
         self.assertEqual(stages, [{"type": "processing", "label": "Space Optimisation",
                                    "detail": "Modes 58, 70 Hz; boundary −4.1 dB",
                                    "grade": "enhanced"}])
+
+    def test_named_by_room_and_version(self):
+        stages = sp.linn_stages(exakt_settings(algorithm="3.0.1"), room="Snug")
+        self.assertEqual(labels(stages)["Space Optimisation"], "Snug room, v3.0.1")
+        stages = sp.linn_stages(exakt_settings(algorithm="3.0.1"), room="Living Room")
+        self.assertEqual(labels(stages)["Space Optimisation"], "Living Room, v3.0.1")
+        self.assertEqual(labels(sp.linn_stages(exakt_settings(algorithm="3.0.1")))["Space Optimisation"], "v3.0.1")
+        self.assertEqual(labels(sp.linn_stages(exakt_settings(), room="Snug"))["Space Optimisation"], "Snug room")
 
     def test_both_channels_count_once(self):
         stages = sp.linn_stages(exakt_settings(modes=[(70.313, -5.027), (58.349, -3.407),
@@ -278,6 +287,14 @@ class ExaktAdapterTest(unittest.TestCase):
         path = self.run_events(1)
         self.assertEqual([s["label"] for s in path["stages"]], ["FLAC", "Space Optimisation", "Amp"])
         self.assertEqual(path["grade"], "enhanced")
+
+    def test_named_by_the_room_the_player_reports(self):
+        self.settings = exakt_settings(algorithm="3.0.1")
+        event(self.a, "Product", ProductRoom="Snug")
+        path = self.run_events(1)
+        self.assertEqual(path["stages"][1]["detail"], "Snug room, v3.0.1")
+        event(self.a, "Product", ProductRoom="Den")
+        self.assertEqual(asyncio.run(self.a.signal_path())["stages"][1]["detail"], "Den room, v3.0.1")
 
     def test_read_again_only_when_they_change(self):
         self.run_events(1, 1, 1)

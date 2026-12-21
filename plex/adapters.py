@@ -301,6 +301,9 @@ class PlexLinnAdapter(object):
         # Exakt2 service), and the settings change count they were read at.
         self._linn_stages = []
         self._exakt_seq = None
+        self._exakt_settings = None
+        # The room the player says it is in, which Space Optimisation is for.
+        self._room = None
         device.listeners.append(self.on_event)
 
     # --- events from the player -------------------------------------------------
@@ -356,6 +359,10 @@ class PlexLinnAdapter(object):
             if self._gone_away():
                 changed.add("state")
         elif service == "Product":
+            if "ProductRoom" in props and props["ProductRoom"] != self._room:
+                self._room = props["ProductRoom"] or None
+                if self._update_linn_stages():
+                    changed.add("signal_path")
             if "SourceXml" in props:
                 self._playlist_source = playlist_source_index(props["SourceXml"])
             if "SourceIndex" in props:
@@ -424,16 +431,23 @@ class PlexLinnAdapter(object):
 
     async def _read_optimisation(self):
         """Read a Linn's processing settings, after they changed."""
-        stages = []
+        settings_xml = None
         try:
             res = await self.device.action("Exakt2", "GetDeviceSettings", DeviceId=EXAKT_INTERNAL_DEVICE)
             settings_xml = next((v for v in res.values() if isinstance(v, str) and "<" in v), None)
-            stages = signal_path.linn_stages(settings_xml)
         except Exception as e:
             print(f"{self.device.name}: could not read its Linn settings: {brief_error(e)}")
-        if stages != self._linn_stages:
-            self._linn_stages = stages
+        self._exakt_settings = settings_xml
+        if self._update_linn_stages():
             self._wake({"signal_path"})
+
+    def _update_linn_stages(self):
+        """Work out the Linn stages again; whether they changed."""
+        stages = signal_path.linn_stages(self._exakt_settings, room=self._room)
+        if stages == self._linn_stages:
+            return False
+        self._linn_stages = stages
+        return True
 
     async def signal_path(self):
         """The current track's signal path for Plexamp, or None."""
