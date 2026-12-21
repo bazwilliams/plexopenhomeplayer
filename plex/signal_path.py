@@ -124,25 +124,75 @@ def _matches(source, decoded):
     return True
 
 
-def space_optimisation(settings_xml):
-    """A Space Optimisation stage from a Linn's Exakt2 device settings, or None
-    if it is off or changes nothing."""
+def linn_stages(settings_xml):
+    """The processing stages in a Linn's Exakt2 device settings: its Custom
+    filters (as the Linn app calls them) and its Space Optimisation, in the
+    order its DSP applies them. Empty if there are none or they cannot be read."""
     if not settings_xml:
-        return None
+        return []
     try:
         root = ET.fromstring(settings_xml)
     except ET.ParseError:
+        return []
+    return [s for s in (custom_filters(root), space_optimisation(root)) if s]
+
+
+def _float(element, path):
+    try:
+        return float(element.findtext(path))
+    except (TypeError, ValueError):
         return None
+
+
+def _hz(value):
+    return f"{value / 1000:g} kHz" if value >= 1000 else f"{value:g} Hz"
+
+
+def _channels(element):
+    """' (left)' or ' (right)' for a filter on one front channel only."""
+    channels = set((element.findtext("Channel") or "").split(":")) - {""}
+    if channels == {"FL"}:
+        return " (left)"
+    if channels == {"FR"}:
+        return " (right)"
+    return ""
+
+
+def custom_filters(root):
+    """The Custom filters stage (bass and treble shelves, roll-on), or None."""
+    config = root.find(".//Configuration/CustomFilters")
+    if config is None:
+        return None
+    parts = []
+    for f in config:
+        freq = _float(f, "F")
+        gain = _float(f, "K")
+        if f.tag == "BassShelf" and gain and freq:
+            parts.append(f"Bass {_db(gain)} below {_hz(freq)}{_channels(f)}")
+        elif f.tag == "TrebleShelf" and gain and freq:
+            parts.append(f"Treble {_db(gain)} above {_hz(freq)}{_channels(f)}")
+        elif f.tag == "SecondOrderRollOn" and freq:
+            parts.append(f"Roll-on at {_hz(freq)}{_channels(f)}")
+        elif f.tag not in ("Version", "BassShelf", "TrebleShelf", "SecondOrderRollOn") and len(f):
+            parts.append(f.tag)
+    if not parts:
+        return None
+    return {"type": "processing", "label": "Custom filters", "detail": ", ".join(parts), "grade": "enhanced"}
+
+
+def space_optimisation(root):
+    """The Space Optimisation stage, or None if it is off or changes nothing."""
     enabled = root.find(".//Configuration/Enabled")
     if enabled is None or (enabled.text or "").strip().lower() != "true":
         return None
     modes = _room_modes(root)
-    # Each channel has a fixed number of filter slots; unused ones are type 0.
-    in_use = [s for s in root.findall(".//eq/design/channel/sos") if (s.findtext("type") or "0").strip() != "0"]
-    if not modes and not in_use:
+    boundary = [g for g in (_float(f, "GainDb") for f in root.findall(".//BoundaryOptimisation/Filter")) if g]
+    if not modes and not boundary:
         return None
-    return {"type": "processing", "label": "Space Optimisation", "detail": _modes_detail(modes),
-            "grade": "enhanced"}
+    detail = _modes_detail(modes) if modes else ""
+    if boundary:
+        detail += (", " if detail else "") + f"boundary {_db(min(boundary))}"
+    return {"type": "processing", "label": "Space Optimisation", "detail": detail, "grade": "enhanced"}
 
 
 def _room_modes(root):
@@ -168,8 +218,6 @@ def _db(value):
 
 
 def _modes_detail(modes):
-    if not modes:
-        return "Linn"
     if len(modes) <= 3:
         return ", ".join(f"{f:.0f} Hz {_db(g)}" for f, g in modes)
     deepest = min(g for _, g in modes)

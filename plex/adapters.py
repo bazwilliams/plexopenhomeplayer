@@ -296,10 +296,10 @@ class PlexLinnAdapter(object):
         # Uri it said it for, so details from the previous track are not
         # reported against the next one.
         self._decoding = {}
-        # A Linn's Space Optimisation stage (None when it has none, it is off,
-        # or the player has no Exakt2 service), and the settings change
-        # count it was read at.
-        self._optimisation = None
+        # A Linn's processing stages from its Exakt2 settings (Custom filters,
+        # Space Optimisation; none when they are off or the player has no
+        # Exakt2 service), and the settings change count they were read at.
+        self._linn_stages = []
         self._exakt_seq = None
         device.listeners.append(self.on_event)
 
@@ -423,16 +423,16 @@ class PlexLinnAdapter(object):
         return self._decoding
 
     async def _read_optimisation(self):
-        """Read a Linn's Space Optimisation, after its settings changed."""
-        stage = None
+        """Read a Linn's processing settings, after they changed."""
+        stages = []
         try:
             res = await self.device.action("Exakt2", "GetDeviceSettings", DeviceId=EXAKT_INTERNAL_DEVICE)
             settings_xml = next((v for v in res.values() if isinstance(v, str) and "<" in v), None)
-            stage = signal_path.space_optimisation(settings_xml)
+            stages = signal_path.linn_stages(settings_xml)
         except Exception as e:
-            print(f"{self.device.name}: could not read its Space Optimisation: {brief_error(e)}")
-        if stage != self._optimisation:
-            self._optimisation = stage
+            print(f"{self.device.name}: could not read its Linn settings: {brief_error(e)}")
+        if stages != self._linn_stages:
+            self._linn_stages = stages
             self._wake({"signal_path"})
 
     async def signal_path(self):
@@ -440,10 +440,9 @@ class PlexLinnAdapter(object):
         if self.queue is None:
             return None
         track = await self.queue.selected_track()
-        processing = [self._optimisation] if self._optimisation else []
         return signal_path.build(signal_path.source_format(track),
                                  signal_path.decoded_format(self._decoding_for(track)),
-                                 self.device.name, processing)
+                                 self.device.name, self._linn_stages)
 
     def _gone_away(self):
         """The player said goodbye, as a Linn does when it loses power. If it
