@@ -1,6 +1,6 @@
 # Signal path: what Plexamp 5 expects
 
-Status: Findings from static analysis, not yet confirmed on the wire.
+Status: Payload confirmed on the wire from Plexamp 5.0.0 on iOS. How Plexamp chooses which remote players to ask is still open.
 
 Source: the strings in Plexamp 5.0.0 beta 10 for Android (`assets/index.android.bundle`,
 Hermes bytecode version 98), read without running the app. Plexamp 4.13.2 (desktop,
@@ -21,16 +21,70 @@ controller from the track's own Plex metadata.
 | `Signal path: not playing yet`, `Could not read the signal path.` | Messages for a player with no path, and for a failed read. |
 | `/:/eventsource/notifications/mesh?includeSinks=` | Plexamp 5 also has a "mesh" of players reached through Plex Media Server's event source. Signal paths may travel that way between Plexamp devices. |
 
+## Confirmed: the payload
+
+A Plexamp 5 player (here the iOS app, which serves Companion on port 32500) answers
+`GET /player/signalPath` with JSON. Stopped, it returns
+`{"version":1,"bitPerfect":false,"stages":[]}`. Playing a 44.1 kHz / 16-bit FLAC through
+the phone's speaker, it returned:
+
+```json
+{
+ "version": 1,
+ "bitPerfect": false,
+ "grade": "highQuality",
+ "gradeCause": {"stage": 2},
+ "stages": [
+  {"type": "source", "label": "FLAC", "detail": "522 kbps",
+   "out": {"rate": 44100, "channels": 2, "bits": 16, "encoding": "int16"}, "grade": "lossless"},
+  {"type": "decoder", "label": "Decoder", "lossless": true,
+   "in": {"rate": 44100, "channels": 2, "bits": 16, "encoding": "int16"},
+   "out": {"rate": 44100, "channels": 2, "bits": 32, "encoding": "float32"}, "grade": "lossless"},
+  {"type": "resampler", "label": "Resampler",
+   "in": {"rate": 44100, "channels": 2, "bits": 32, "encoding": "float32"},
+   "out": {"rate": 48000, "channels": 2, "bits": 32, "encoding": "float32"}, "grade": "highQuality"},
+  {"type": "mixer", "label": "Mixer",
+   "in": {"rate": 48000, "channels": 2, "bits": 32, "encoding": "float32"},
+   "out": {"rate": 48000, "channels": 2, "bits": 32, "encoding": "float32"}, "grade": "lossless"},
+  {"type": "output", "label": "Core Audio", "detail": "Speaker (45 ms)",
+   "in": {"rate": 48000, "channels": 2, "bits": 32, "encoding": "float32"},
+   "out": {"rate": 48000, "channels": 2}, "grade": "lossless"}
+ ]
+}
+```
+
+- `stages` run from source to output. Each has a `type`, a `label`, an optional `detail`,
+  `in` and `out` formats (`rate`, `channels`, `bits`, `encoding`) and its own `grade`.
+  A source has only `out`; the output's `out` has no `bits` or `encoding`.
+- The overall `grade` is the worst stage's; `gradeCause.stage` is that stage's index.
+- Grades seen: `lossless`, `highQuality`. Others still to find (likely a lossy grade and
+  a bit-perfect one; the string `enhanced` also appears).
+- Asking with `Accept: text/event-stream` still returns plain JSON, so the
+  `event: signalPath` stream is served somewhere else.
+
+The phone's `/resources` entry identifies it as `product="Plexamp"`, `version="5.0.0"`,
+`deviceClass="mobile"`, with capabilities `timeline,playback,playqueues,playqueues-creation`.
+Its music timeline adds `leveling`, `equalizer` and `sweetFades` attributes, but no signal
+path fields.
+
+## What Plexamp does with Plex Openhome Player
+
+Controlling a Linn from Plexamp 5 on iOS shows no signal quality indicator, and Plexamp
+sends no request for `/player/signalPath` (nor anything else unhandled). It decides from
+something it already knows about the player, such as its product name, version or device
+class in `/resources`, or whether it is a "mesh" player (`isPlayerMeshPlayer`), before
+asking. Plex Openhome Player currently advertises `product="Plex Openhome Player"` and no
+`version`.
+
 ## Open questions
 
 - Does Plexamp ask a third-party Companion player for `/player/signalPath` at all, or
   only players it recognises as Plexamp (by product name, or through the mesh)?
-- The JSON schema: stage kinds, field names and grade values.
+- The full set of grades and stage types (lossy sources, bit-perfect outputs).
 - What a player must advertise (in GDM, `/resources` or Companion capabilities) for
   Plexamp to try.
 
 ## Next step
 
-Log every request the app receives for a path it does not handle, then open Signal Path
-for a Linn in Plexamp 5. A request for `/player/signalPath` (or an event stream
-subscription) answers the first question and shows the headers and parameters used.
+Serve `/player/signalPath` from Plex Openhome Player with a fixed path (phase 2), then
+change one thing at a time in what the players advertise until Plexamp asks for it.
