@@ -76,6 +76,29 @@ class in `/resources`, or whether it is a "mesh" player (`isPlayerMeshPlayer`), 
 asking. Plex Openhome Player currently advertises `product="Plex Openhome Player"` and no
 `version`.
 
+## Tried: advertising as Plexamp (2026-12-21)
+
+With `/player/signalPath` served, the Linns advertised in GDM, `/resources` and their
+Plex headers first as `product=Plexamp`, `version=5.0.0`, then also as `platform=Linux`,
+`deviceClass=pc` with capabilities `timeline,playback,playqueues,playqueues-creation`.
+The iPhone (reopened each time) kept polling the players' timelines but never asked for a
+signal path, and showed no quality indicator.
+
+plex.tv still listed the Linns as before, because their registration there was made when
+they were linked:
+
+| | product | version | provides | presence |
+| --- | --- | --- | --- | --- |
+| iPhone | Plexamp | 5.0.0 | client,player,pubsub-player | 1 |
+| Linns | Plex Openhome Player | 1 | player,pubsub-player | 0 |
+
+So Plexamp may judge players by their plex.tv entry, by a live plex.tv presence, or
+through the Plexamp "mesh", none of which the test changed. Copying Plexamp's identity on
+plex.tv would mean relinking every profile under a false product name, which is not a
+direction worth taking. The next step is to watch a genuine remote Plexamp 5 player
+(Caldera headless beta on a Raspberry Pi) being opened in Plexamp, to see how Plexamp
+reaches its signal path.
+
 ## Open questions
 
 - Does Plexamp ask a third-party Companion player for `/player/signalPath` at all, or
