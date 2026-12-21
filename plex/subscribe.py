@@ -57,6 +57,9 @@ class SubscribeManager(object):
     running = True
     last_server_notify_state = {}
     last_server_notify_at = {}
+    # The token each player's reports were last refused with (HTTP 401), so
+    # they are not sent again until a controller hands it a new one.
+    rejected_token = {}
 
     def get_subscriber(self, target_uuid: str, client_uuid: str):
         s = [s for s in self.subscribers.get(target_uuid, []) if s.uuid == client_uuid]
@@ -115,6 +118,11 @@ class SubscribeManager(object):
             return
         if adapter.plex_state is None:
             return
+        token = getattr(adapter.plex_lib, "token", None)
+        if self.rejected_token.get(device.uuid, object()) == token and not force:
+            # Seen live: a paused queue's token expired, and the refused
+            # report was sent and logged every few seconds for six days.
+            return
         if self.last_server_notify_state.get(device.uuid, "") == adapter.plex_state == "stopped" and not force:
             return
         # Report to the server whether or not a controller happens to be
@@ -137,10 +145,16 @@ class SubscribeManager(object):
             return
         params.update(pms_header(device))
         async with g.http.get(adapter.plex_lib.get_timeline(), params=params) as res:
+            if res.status == 401:
+                self.rejected_token[device.uuid] = token
+                print(f"{device.name}: the Plex server no longer accepts the token its queue came with; "
+                      f"progress is not reported until a controller sends a new queue")
+                return
+            self.rejected_token.pop(device.uuid, None)
             try:
                 res.raise_for_status()
             except Exception as e:
-                print(f"notify server error {brief_error(e)}")
+                print(f"{device.name} notify server error {brief_error(e)}")
 
     async def notify(self):
         await self.notify_server()

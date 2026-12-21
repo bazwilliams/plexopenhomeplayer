@@ -35,12 +35,19 @@ class ServerNotifyTest(unittest.TestCase):
         self.man.subscribers = {}
         self.man.last_server_notify_state = {}
         self.man.last_server_notify_at = {}
+        self.man.rejected_token = {}
+        self.status = 200
         self.device = Device()
         self.adapter = FakeAdapter()
         self.sent = []
 
     def _notify(self, force=False):
+        status = self.status
+
         class Res:
+            def __init__(self):
+                self.status = status
+
             def raise_for_status(self):
                 return None
 
@@ -59,8 +66,32 @@ class ServerNotifyTest(unittest.TestCase):
              mock.patch.object(ps, "pms_header", return_value={}), \
              mock.patch.object(ps.g, "http", create=True) as http:
             http.get = lambda *a, **k: Ctx(self)
-            self.adapter.plex_lib = mock.Mock()
+            if not isinstance(self.adapter.plex_lib, mock.Mock):
+                self.adapter.plex_lib = mock.Mock(token="tok1")
             asyncio.run(self.man.notify_server_device(self.device, force=force))
+
+    def test_a_refused_token_is_not_sent_again(self):
+        """Seen live: a paused queue's token expired, and the refused report
+        was sent and logged every few seconds for six days."""
+        self.status = 401
+        with mock.patch("builtins.print") as printed:
+            self._notify()
+            self.man.last_server_notify_at["u1"] = 0
+            self.adapter.plex_state = "paused"
+            self._notify()
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(printed.call_count, 1)
+
+    def test_reports_start_again_with_a_new_token(self):
+        self.status = 401
+        with mock.patch("builtins.print"):
+            self._notify()
+        self.status = 200
+        self.adapter.plex_lib.token = "tok2"
+        self.man.last_server_notify_at["u1"] = 0
+        self._notify()
+        self.assertEqual(len(self.sent), 2)
+        self.assertNotIn("u1", self.man.rejected_token)
 
     def test_the_server_is_told_with_nothing_subscribed(self):
         self._notify()
