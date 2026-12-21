@@ -25,7 +25,21 @@ class Settings(BaseSettings):
     # a plex.direct name cannot be turned into a usable LAN address on its own.
     plex_lan_address: str = None
     config_path = "config"
+    # Experimental (feature/signal-path): answer /player/signalPath, and change
+    # what players advertise to controllers, to find what makes Plexamp 5 ask
+    # for a signal path. ADVERTISE is `name=value;name=value` with the names
+    # product, version, deviceClass, platform and protocolCapabilities.
+    signal_path_experimental = False
+    advertise: str = ""
     data_file_name = "data.json"
+
+    def advertised(self, name, default):
+        """What players advertise as `name`, unless ADVERTISE overrides it."""
+        for part in (self.advertise or "").split(";"):
+            key, _, value = part.partition("=")
+            if key.strip() == name and value.strip():
+                return value.strip()
+        return default
 
     def dlna_name_alias(self, uuid: str, name: str, ip: str):
         data = self.load_data()

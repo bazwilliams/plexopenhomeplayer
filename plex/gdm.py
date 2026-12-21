@@ -66,13 +66,13 @@ class PlexGDM(object):
             "Name": self.device.name,
             "Port": str(self.server_port),
             "Content-Type": "plex/media-player",
-            "Product": self.device.model,
+            "Product": settings.advertised("product", self.device.model),
             "Protocol": "plex",
             "Protocol-Version": "1",
-            "Protocol-Capabilities": "timeline,playback,playqueues",
-            "Version": settings.platform_version,
+            "Protocol-Capabilities": settings.advertised("protocolCapabilities", "timeline,playback,playqueues"),
+            "Version": settings.advertised("version", settings.platform_version),
             "Resource-Identifier": self.device.uuid,
-            "Device-Class": "stb"
+            "Device-Class": settings.advertised("deviceClass", "stb")
         }
         client_data = ""
         for key, value in data.items():

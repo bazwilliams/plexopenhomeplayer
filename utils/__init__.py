@@ -71,10 +71,10 @@ def pms_header(device):
         'X-Plex-Client-Identifier': device.uuid,
         'X-Plex-Device': device.model,
         'X-Plex-Device-Name': device.name,
-        'X-Plex-Platform': settings.platform,
+        'X-Plex-Platform': settings.advertised("platform", settings.platform),
         'X-Plex-Platform-Version': settings.platform_version,
-        'X-Plex-Product': device.model,
-        'X-Plex-Version': settings.version,
+        'X-Plex-Product': settings.advertised("product", device.model),
+        'X-Plex-Version': settings.advertised("version", settings.version),
         'X-Plex-Provides': 'player,pubsub-player'
     }
 
@@ -85,10 +85,10 @@ def plex_server_response_headers(device):
         'Connection': 'keep-alive',
         'Accept-Language': 'en',
         'X-Plex-Device': device.model,
-        'X-Plex-Platform': settings.platform,
+        'X-Plex-Platform': settings.advertised("platform", settings.platform),
         'X-Plex-Platform-Version': settings.platform_version,
-        'X-Plex-Product': device.model,
-        'X-Plex-Version': settings.version,
+        'X-Plex-Product': settings.advertised("product", device.model),
+        'X-Plex-Version': settings.advertised("version", settings.version),
         'X-Plex-Client-Identifier': device.uuid,
         'X-Plex-Device-Name': device.name,
         'X-Plex-Provides': 'player,pubsub-player',

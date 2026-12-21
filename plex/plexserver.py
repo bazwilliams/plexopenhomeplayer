@@ -7,6 +7,7 @@ from plex.subscribe import sub_man
 from utils import plex_server_response_headers, timeline_poll_headers, g, fallback_charset, brief_error
 from settings import settings
 import asyncio
+import json
 from plex.adapters import adapter_by_device
 from plex.gdm import PlexGDM
 from fastapi.templating import Jinja2Templates
@@ -501,14 +502,37 @@ async def resources(request: Request, target_uuid: str = Header(None, alias="x-p
     if device is None:
         raise HTTPException(404, f"no device {target_uuid}")
     res = "<MediaContainer>"
+    adv = settings.advertised
     res += f'<Player title="{device.name}" protocol="plex" protocolVersion="1" ' \
-           f'protocolCapabilities="timeline,playback,playqueues" ' \
-           f'machineIdentifier="{device.uuid}" product="{device.model}" ' \
-           f'platform="{settings.platform}" ' \
+           f'protocolCapabilities="{adv("protocolCapabilities", "timeline,playback,playqueues")}" ' \
+           f'machineIdentifier="{device.uuid}" product="{adv("product", device.model)}" ' \
+           f'platform="{adv("platform", settings.platform)}" ' \
            f'platformVersion="{settings.platform_version}" ' \
-           f'version="{settings.version}" deviceClass="stb"/>'
+           f'version="{adv("version", settings.version)}" deviceClass="{adv("deviceClass", "stb")}"/>'
     res += "</MediaContainer>"
     return await build_response(res, device=device)
+
+
+@s.get("/player/signalPath")
+async def signal_path(request: Request, target_uuid: str = Header(None, alias="x-plex-target-client-identifier")):
+    """Experimental: a fixed signal path, to find out whether Plexamp 5 asks
+    this player for one and shows it."""
+    who = f"{request.headers.get('x-plex-product')} {request.headers.get('x-plex-version')}"
+    print(f"signal path asked for {target_uuid} by {who}")
+    device = await get_device_by_uuid(target_uuid)
+    if not settings.signal_path_experimental or device is None:
+        raise HTTPException(404, "no signal path")
+    pcm = {"rate": 44100, "channels": 2, "bits": 16, "encoding": "int16"}
+    body = {
+        "version": 1, "bitPerfect": True, "grade": "lossless", "gradeCause": {"stage": 0},
+        "stages": [
+            {"type": "source", "label": "FLAC", "detail": "test path", "out": pcm, "grade": "lossless"},
+            {"type": "output", "label": device.name, "detail": "OpenHome", "in": pcm,
+             "out": {"rate": 44100, "channels": 2}, "grade": "lossless"},
+        ],
+    }
+    return Response(json.dumps(body), media_type="application/json",
+                    headers=plex_server_response_headers(device))
 
 
 @s.get("/player/mirror/details")
